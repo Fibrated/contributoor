@@ -161,7 +161,7 @@ ignore_diff_paths = ["tests/**"]
 
 ```yaml
 - name: Run contributoor preflight
-  if: github.event_name == 'pull_request'
+  if: github.event_name == 'pull_request' && !endsWith(github.event.pull_request.user.login, '[bot]')
   env:
     PR_TITLE: ${{ github.event.pull_request.title }}
     PR_BODY: ${{ github.event.pull_request.body }}
