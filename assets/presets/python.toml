@@ -1,0 +1,63 @@
+[[targets]]
+repo = "astral-sh/ruff"
+tier = 1
+org_group = "astral"
+languages = ["Rust", "Python"]
+focus = "Fast Python linter and code formatter"
+preferred_labels = ["bug", "help wanted"]
+
+[[targets]]
+repo = "astral-sh/uv"
+tier = 1
+org_group = "astral"
+languages = ["Rust", "Python"]
+focus = "Fast Python package and project manager"
+preferred_labels = ["bug", "help wanted"]
+
+[[targets]]
+repo = "pytest-dev/pytest"
+tier = 1
+org_group = "python"
+languages = ["Python"]
+focus = "Python testing framework"
+preferred_labels = ["type: bug", "good first issue"]
+
+[[targets]]
+repo = "pydantic/pydantic"
+tier = 1
+org_group = "pydantic"
+languages = ["Python", "Rust"]
+focus = "Data validation using Python type hints"
+preferred_labels = ["bug V2", "help wanted"]
+
+[[targets]]
+repo = "fastapi/fastapi"
+tier = 2
+org_group = "python"
+languages = ["Python"]
+focus = "Modern Python web framework"
+preferred_labels = ["bug"]
+
+[[targets]]
+repo = "Textualize/rich"
+tier = 2
+org_group = "textualize"
+languages = ["Python"]
+focus = "Rich text and formatting in the terminal"
+preferred_labels = ["bug", "help wanted"]
+
+[[targets]]
+repo = "encode/httpx"
+tier = 2
+org_group = "encode"
+languages = ["Python"]
+focus = "HTTP client for Python"
+preferred_labels = ["bug"]
+
+[[targets]]
+repo = "psf/black"
+tier = 2
+org_group = "python"
+languages = ["Python"]
+focus = "Uncompromising Python code formatter"
+preferred_labels = ["T: bug", "good first issue"]

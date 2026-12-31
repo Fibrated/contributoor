@@ -1,0 +1,47 @@
+[package]
+name = "contributoor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fast, read-only open-source contribution scout, repo contract synthesizer, and local PR preflight gate"
+readme = "README.md"
+homepage = "https://github.com/Fibrated/contributoor"
+repository = "https://github.com/Fibrated/contributoor"
+documentation = "https://github.com/Fibrated/contributoor#readme"
+license = "MIT OR Apache-2.0"
+keywords = ["cli", "github", "open-source", "git", "preflight"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".github/", "scripts/", "deny.toml"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "forbid"

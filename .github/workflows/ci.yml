@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Build, test, and guardrails (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Run guardrails (Unix)
+        if: runner.os != 'Windows'
+        run: bash scripts/guardrails.sh
+
+      - name: Run guardrails (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/guardrails.ps1
+
+      - name: Verify crate package list
+        if: runner.os == 'Linux'
+        run: cargo package --locked --allow-dirty --list >/dev/null
+
+      - name: Build release binary and run smoke checks
+        shell: bash
+        run: |
+          cargo build --locked --release
+          BIN="target/release/contributoor"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="target/release/contributoor.exe"
+          fi
+          "$BIN" --version
+          "$BIN" --help >/dev/null
+          "$BIN" targets --preset rust --format json >/dev/null
+          "$BIN" skill print >/dev/null
+
+      - name: Dogfood preflight on pull request
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          git checkout --detach "$PR_HEAD_SHA"
+          printf '%s' "$PR_BODY" | target/release/contributoor preflight \
+            --base "$BASE_REF" \
+            --allow-detached \
+            --title="$PR_TITLE" \
+            --body-file - \
+            --format github

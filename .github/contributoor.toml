@@ -1,0 +1,17 @@
+schema = "contributoor.contract/1"
+
+[pr]
+base_branch = "main"
+conventional_titles = true
+single_scope = true
+require_linked_issue = false
+max_lines = 400
+max_files = 12
+max_body_words = 300
+allow_changesets = false
+recurring_headings = ["Problem", "Fix", "Verification"]
+
+[guardrails]
+scripts = ["scripts/guardrails.sh", "scripts/guardrails.ps1"]
+forbid_terms = []
+ignore_diff_paths = ["tests/**"]

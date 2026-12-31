@@ -1,0 +1,5 @@
+/target
+.contributoor/
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a reproducible bug, false positive, or edge-case failure
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: contributoor version
+      placeholder: "contributoor 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact command, input, and git/environment state needed to reproduce.
+      placeholder: |
+        1. Run `contributoor preflight ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

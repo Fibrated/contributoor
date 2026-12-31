@@ -1,0 +1,79 @@
+[[targets]]
+repo = "astral-sh/ruff"
+tier = 1
+org_group = "astral"
+languages = ["Rust", "Python"]
+focus = "Fast Python linter and code formatter"
+preferred_labels = ["bug", "help wanted"]
+
+[[targets]]
+repo = "astral-sh/uv"
+tier = 1
+org_group = "astral"
+languages = ["Rust", "Python"]
+focus = "Fast Python package and project manager"
+preferred_labels = ["bug", "help wanted"]
+
+[[targets]]
+repo = "oxc-project/oxc"
+tier = 1
+org_group = "voidzero"
+languages = ["Rust", "TypeScript"]
+focus = "JavaScript and TypeScript toolchain in Rust"
+preferred_labels = ["C-bug", "good first issue"]
+
+[[targets]]
+repo = "zed-industries/zed"
+tier = 1
+org_group = "zed"
+languages = ["Rust"]
+focus = "High-performance multiplayer code editor"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "BurntSushi/ripgrep"
+tier = 2
+org_group = "cli"
+languages = ["Rust"]
+focus = "Line-oriented recursive regex search tool"
+preferred_labels = ["bug"]
+
+[[targets]]
+repo = "sharkdp/fd"
+tier = 2
+org_group = "cli"
+languages = ["Rust"]
+focus = "Simple, fast alternative to find"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "sharkdp/bat"
+tier = 2
+org_group = "cli"
+languages = ["Rust"]
+focus = "cat clone with syntax highlighting and git integration"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "helix-editor/helix"
+tier = 2
+org_group = "helix"
+languages = ["Rust"]
+focus = "Post-modern modal text editor"
+preferred_labels = ["C-bug", "E-easy"]
+
+[[targets]]
+repo = "nushell/nushell"
+tier = 2
+org_group = "nushell"
+languages = ["Rust"]
+focus = "Structured-data shell"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "clap-rs/clap"
+tier = 2
+org_group = "rust-cli"
+languages = ["Rust"]
+focus = "Command line argument parser for Rust"
+preferred_labels = ["C-bug", "E-easy"]

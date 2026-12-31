@@ -1,0 +1,63 @@
+[[targets]]
+repo = "biomejs/biome"
+tier = 1
+org_group = "biome"
+languages = ["Rust", "TypeScript"]
+focus = "Toolchain for web projects (formatter, linter)"
+preferred_labels = ["S-Bug-confirmed", "good first issue"]
+
+[[targets]]
+repo = "oxc-project/oxc"
+tier = 1
+org_group = "voidzero"
+languages = ["Rust", "TypeScript"]
+focus = "JavaScript and TypeScript toolchain in Rust"
+preferred_labels = ["C-bug", "good first issue"]
+
+[[targets]]
+repo = "vitejs/vite"
+tier = 1
+org_group = "voidzero"
+languages = ["TypeScript"]
+focus = "Frontend build tool"
+preferred_labels = ["p3-minor-bug", "good first issue"]
+
+[[targets]]
+repo = "vitest-dev/vitest"
+tier = 1
+org_group = "voidzero"
+languages = ["TypeScript"]
+focus = "Vite-native testing framework"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "honojs/hono"
+tier = 1
+org_group = "hono"
+languages = ["TypeScript"]
+focus = "Web framework built on Web Standards"
+preferred_labels = ["bug", "good first issue"]
+
+[[targets]]
+repo = "colinhacks/zod"
+tier = 2
+org_group = "typescript"
+languages = ["TypeScript"]
+focus = "TypeScript-first schema validation"
+preferred_labels = ["bug"]
+
+[[targets]]
+repo = "anomalyco/opencode"
+tier = 2
+org_group = "anomaly"
+languages = ["TypeScript"]
+focus = "Open-source terminal coding agent"
+preferred_labels = ["bug"]
+
+[[targets]]
+repo = "oven-sh/bun"
+tier = 2
+org_group = "bun"
+languages = ["Zig", "TypeScript"]
+focus = "All-in-one JavaScript and TypeScript toolkit"
+preferred_labels = ["bug"]
