@@ -2,6 +2,14 @@
 
 All notable changes to `contributoor` are documented in this file.
 
+## [0.3.0] - 2027-01-01
+
+### Added
+- **Agent-friendly `preflight` flags:** `--only-failures` (`-q` / `--quiet`) omits `PASS` lines across table, Markdown, and JSON while keeping true summary counts; `--from-commit` evaluates HEAD's commit subject and body directly from the single `git log -z` pass; `--draft` auto-loads `.contributoor/<slug>/PR_DRAFT.md` created by `contributoor brief`.
+- **CLI-integrated agent skills (`skill print --cli` & `skill install`):** Added `assets/SKILL_CLI.md` with the deterministic 4-step `contributoor` workflow and `contributoor skill install [--cli] [--target agents|claude|codex] [--path <file>]` with versioned JSON output (`contributoor.skill/1`).
+- **Deeper read-only `scout`:** Passed `--label` filters directly to GitHub GraphQL `issues(labels: $labels)` server-side (OR semantics, zero Search API rate-limit penalty) and added `--search <QUERY>` backed by read-only GraphQL `search(type: ISSUE)` with qualifier-injection neutralization to scan across all open issues in large repositories.
+- **Live CI dogfooding of `action.yml`:** `.github/workflows/ci.yml` now dogfoods `uses: ./` on pull requests and validates the emitted SARIF 2.1.0 artifact.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

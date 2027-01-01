@@ -467,7 +467,7 @@ pub fn format_brief_json(out: &BriefOutput) -> Result<String, AppError> {
 
 // --- preflight ---
 
-pub fn format_preflight_table(report: &PreflightReport) -> String {
+pub fn format_preflight_table(report: &PreflightReport, only_failures: bool) -> String {
     let mut lines = vec![format!(
         "=== {} PREFLIGHT ===",
         APP_NAME.to_ascii_uppercase()
@@ -481,17 +481,25 @@ pub fn format_preflight_table(report: &PreflightReport) -> String {
             report.contract_source
         ));
     }
-    lines.push(String::new());
 
-    for f in &report.findings {
-        lines.push(format!(
-            "[{:<4}] {}: {}",
-            f.severity.as_tag(),
-            f.check,
-            f.message
-        ));
-        for d in &f.details {
-            lines.push(format!("       - {d}"));
+    let visible: Vec<&crate::preflight::PreflightFinding> = report
+        .findings
+        .iter()
+        .filter(|f| !only_failures || f.severity != Severity::Pass)
+        .collect();
+
+    if !visible.is_empty() {
+        lines.push(String::new());
+        for f in visible {
+            lines.push(format!(
+                "[{:<4}] {}: {}",
+                f.severity.as_tag(),
+                f.check,
+                f.message
+            ));
+            for d in &f.details {
+                lines.push(format!("       - {d}"));
+            }
         }
     }
     lines.push(String::new());
@@ -509,21 +517,27 @@ pub fn format_preflight_table(report: &PreflightReport) -> String {
     lines.join("\n")
 }
 
-pub fn format_preflight_markdown(report: &PreflightReport) -> String {
-    let mut lines = vec![
-        format!("## Preflight Result: `{}`", report.status),
-        String::new(),
-        "| Status | Check | Message |".into(),
-        "|:---:|---|---|".into(),
-    ];
-    for f in &report.findings {
-        let msg = f.message.replace('|', "\\|");
-        lines.push(format!(
-            "| `{}` | `{}` | {} |",
-            f.severity.as_tag(),
-            f.check,
-            msg
-        ));
+pub fn format_preflight_markdown(report: &PreflightReport, only_failures: bool) -> String {
+    let mut lines = vec![format!("## Preflight Result: `{}`", report.status)];
+    let visible: Vec<&crate::preflight::PreflightFinding> = report
+        .findings
+        .iter()
+        .filter(|f| !only_failures || f.severity != Severity::Pass)
+        .collect();
+
+    if !visible.is_empty() {
+        lines.push(String::new());
+        lines.push("| Status | Check | Message |".into());
+        lines.push("|:---:|---|---|".into());
+        for f in visible {
+            let msg = f.message.replace('|', "\\|");
+            lines.push(format!(
+                "| `{}` | `{}` | {} |",
+                f.severity.as_tag(),
+                f.check,
+                msg
+            ));
+        }
     }
     lines.push(String::new());
     lines.push(format!(
@@ -533,9 +547,15 @@ pub fn format_preflight_markdown(report: &PreflightReport) -> String {
     lines.join("\n")
 }
 
-pub fn format_preflight_json(report: &PreflightReport) -> Result<String, AppError> {
-    let val = serde_json::to_value(report)
+pub fn format_preflight_json(
+    report: &PreflightReport,
+    only_failures: bool,
+) -> Result<String, AppError> {
+    let mut val = serde_json::to_value(report)
         .map_err(|e| AppError::Io(format!("Couldn't serialize preflight JSON: {e}")))?;
+    if only_failures && let Some(findings) = val.get_mut("findings").and_then(Value::as_array_mut) {
+        findings.retain(|f| f.get("severity").and_then(Value::as_str) != Some("PASS"));
+    }
     to_pretty_json(&val)
 }
 

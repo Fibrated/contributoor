@@ -14,13 +14,13 @@ use crate::health::{HealthWarning, ScoreFactor, analyze_targets_parallel};
 use crate::parallel::map_bounded;
 use crate::sanitize::{sanitize_inline, strip_invisible};
 use crate::target::TargetRepo;
-use crate::time::{days_since, now_unix_secs};
+use crate::time::{days_since, format_unix_date, now_unix_secs};
 
 const SCOUT_QUERY: &str = r#"
-query($owner: String!, $name: String!, $limit: Int!) {
+query($owner: String!, $name: String!, $limit: Int!, $labels: [String!]) {
   repository(owner: $owner, name: $name) {
     nameWithOwner
-    issues(states: OPEN, first: $limit, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    issues(states: OPEN, first: $limit, labels: $labels, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
         number
         title
@@ -28,6 +28,68 @@ query($owner: String!, $name: String!, $limit: Int!) {
         body
         createdAt
         updatedAt
+        author {
+          login
+        }
+        assignees(first: 5) {
+          totalCount
+        }
+        labels(first: 12) {
+          nodes {
+            name
+          }
+        }
+        comments(last: 10) {
+          totalCount
+          nodes {
+            author {
+              login
+            }
+            authorAssociation
+            body
+            createdAt
+          }
+        }
+        timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 12) {
+          nodes {
+            ... on CrossReferencedEvent {
+              source {
+                __typename
+                ... on PullRequest {
+                  number
+                  state
+                  url
+                  title
+                  isDraft
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const SCOUT_SEARCH_QUERY: &str = r#"
+query($owner: String!, $name: String!, $q: String!, $limit: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+  }
+  search(query: $q, type: ISSUE, first: $limit) {
+    nodes {
+      ... on Issue {
+        number
+        state
+        title
+        url
+        body
+        createdAt
+        updatedAt
+        repository {
+          nameWithOwner
+        }
         author {
           login
         }
@@ -209,6 +271,7 @@ pub struct ScoutOptions {
     pub since_days: Option<u64>,
     pub include_labels: Vec<String>,
     pub exclude_labels: Vec<String>,
+    pub search: Option<String>,
     pub weighted: bool,
 }
 
@@ -323,6 +386,227 @@ pub fn scout_targets_parallel(
     }
 }
 
+/// Strips double quotes and doubles backslashes so a value wrapped in `"..."`
+/// can never emit an escaped closing quote (`\"`) in GitHub's search parser.
+fn escape_search_quoted(raw: &str) -> String {
+    sanitize_inline(raw)
+        .text
+        .replace('"', "")
+        .replace('\\', "\\\\")
+}
+
+/// Builds a strictly scoped read-only GitHub issue search query string.
+/// Neutralizes `:` qualifiers, boolean operators, flag prefixes, and backslash
+/// quote-escapes inside user keywords so search terms cannot escape `repo:owner/name`.
+pub fn build_scout_search_query(
+    owner: &str,
+    name: &str,
+    terms: &str,
+    include_labels: &[String],
+    exclude_labels: &[String],
+    since_days: Option<u64>,
+    now_unix: i64,
+) -> String {
+    let mut parts = vec![
+        format!("repo:{owner}/{name}"),
+        "is:issue".to_string(),
+        "is:open".to_string(),
+        "sort:updated-desc".to_string(),
+    ];
+
+    if let Some(days) = since_days {
+        let clamped_days = i64::try_from(days).unwrap_or(36_500).min(36_500);
+        let cutoff = now_unix.saturating_sub(clamped_days.saturating_mul(86_400));
+        parts.push(format!("updated:>={}", format_unix_date(cutoff)));
+    }
+
+    let safe_include: Vec<String> = include_labels
+        .iter()
+        .map(|l| escape_search_quoted(l))
+        .filter(|l| !l.is_empty() && !l.contains(','))
+        .collect();
+    if !safe_include.is_empty() && safe_include.len() == include_labels.len() {
+        let joined = safe_include
+            .iter()
+            .map(|l| format!("\"{l}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("label:{joined}"));
+    }
+
+    for excl in exclude_labels {
+        let clean = escape_search_quoted(excl);
+        if !clean.is_empty() {
+            parts.push(format!("-label:\"{clean}\""));
+        }
+    }
+
+    let clean_terms = sanitize_inline(terms).text;
+    for tok in clean_terms.split_whitespace() {
+        let unquoted = tok.replace('"', "");
+        if unquoted.is_empty() {
+            continue;
+        }
+        if unquoted.contains([':', '(', ')', '\\'])
+            || unquoted.starts_with(['-', '+'])
+            || matches!(unquoted.as_str(), "OR" | "AND" | "NOT")
+        {
+            let escaped = unquoted.replace('\\', "\\\\");
+            parts.push(format!("\"{escaped}\""));
+        } else {
+            parts.push(unquoted);
+        }
+    }
+
+    parts.join(" ")
+}
+
+fn format_graphql_errors(errors: &[Value]) -> String {
+    let msgs: Vec<String> = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(Value::as_str))
+        .map(|m| sanitize_inline(m).text)
+        .filter(|m| !m.is_empty())
+        .collect();
+    if msgs.is_empty() {
+        "unknown GraphQL error".to_string()
+    } else {
+        msgs.join("; ")
+    }
+}
+
+fn extract_repository_obj<'a>(
+    raw: &'a Value,
+    errors: &[Value],
+    repo_name: &str,
+) -> Result<(&'a Value, String), AppError> {
+    let repo_obj = match raw
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .filter(|r| !r.is_null())
+    {
+        Some(obj) => obj,
+        None => {
+            let has_non_not_found = errors
+                .iter()
+                .any(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"));
+            if !errors.is_empty() && has_non_not_found {
+                return Err(AppError::GitHub(format!(
+                    "GitHub GraphQL error while scouting '{repo_name}': {}",
+                    format_graphql_errors(errors)
+                )));
+            }
+            return Err(AppError::NotFound(format!(
+                "Repository '{repo_name}' was not found or is not accessible."
+            )));
+        }
+    };
+
+    let canonical_repo = repo_obj
+        .get("nameWithOwner")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_inline(s).text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| repo_name.to_string());
+
+    Ok((repo_obj, canonical_repo))
+}
+
+fn parse_search_response(raw: &Value, repo_name: &str) -> Result<(String, Vec<Value>), AppError> {
+    let errors = raw
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let (_, canonical_repo) = extract_repository_obj(raw, errors, repo_name)?;
+
+    let has_search_level_error =
+        errors
+            .iter()
+            .any(|e| match e.get("path").and_then(Value::as_array) {
+                None => true,
+                Some(path) => {
+                    path.len() <= 2 && path.first().and_then(Value::as_str) == Some("search")
+                }
+            });
+
+    let nodes = raw
+        .get("data")
+        .and_then(|d| d.get("search"))
+        .and_then(|s| s.get("nodes"))
+        .and_then(Value::as_array);
+
+    match nodes {
+        Some(_) if has_search_level_error => Err(AppError::GitHub(format!(
+            "GitHub issue search failed for '{canonical_repo}': {}",
+            format_graphql_errors(errors)
+        ))),
+        Some(arr) => Ok((canonical_repo, arr.clone())),
+        None => {
+            if !errors.is_empty() {
+                Err(AppError::GitHub(format!(
+                    "GitHub issue search failed for '{canonical_repo}': {}",
+                    format_graphql_errors(errors)
+                )))
+            } else {
+                Err(AppError::GitHub(format!(
+                    "GitHub issue search returned an unexpected null response for '{canonical_repo}'."
+                )))
+            }
+        }
+    }
+}
+
+fn parse_issues_response(raw: &Value, repo_name: &str) -> Result<(String, Vec<Value>), AppError> {
+    let errors = raw
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let (repo_obj, canonical_repo) = extract_repository_obj(raw, errors, repo_name)?;
+
+    let has_issues_level_error =
+        errors
+            .iter()
+            .any(|e| match e.get("path").and_then(Value::as_array) {
+                None => true,
+                Some(path) => {
+                    path.first().and_then(Value::as_str) == Some("repository")
+                        && path.get(1).and_then(Value::as_str) == Some("issues")
+                        && (path.len() == 2
+                            || (path.len() == 3
+                                && path.get(2).and_then(Value::as_str) == Some("nodes")))
+                }
+            });
+
+    let nodes = repo_obj
+        .get("issues")
+        .and_then(|i| i.get("nodes"))
+        .and_then(Value::as_array);
+
+    match nodes {
+        Some(_) if has_issues_level_error => Err(AppError::GitHub(format!(
+            "GitHub issues query failed for '{canonical_repo}': {}",
+            format_graphql_errors(errors)
+        ))),
+        Some(arr) => Ok((canonical_repo, arr.clone())),
+        None => {
+            if !errors.is_empty() {
+                Err(AppError::GitHub(format!(
+                    "GitHub issues query failed for '{canonical_repo}': {}",
+                    format_graphql_errors(errors)
+                )))
+            } else {
+                Err(AppError::GitHub(format!(
+                    "GitHub issues query returned an unexpected null response for '{canonical_repo}'."
+                )))
+            }
+        }
+    }
+}
+
 fn scout_repo(
     client: &GitHubClient,
     target: &TargetRepo,
@@ -332,34 +616,6 @@ fn scout_repo(
 ) -> Result<Vec<IssueOpportunity>, AppError> {
     let spec = target.spec()?;
     let limit = opts.per_repo.clamp(1, 100);
-    let raw = client.graphql_query(
-        SCOUT_QUERY,
-        &json!({ "owner": spec.owner, "name": spec.name, "limit": limit }),
-    )?;
-    let repo_data = raw
-        .get("data")
-        .and_then(|d| d.get("repository"))
-        .filter(|r| !r.is_null())
-        .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "Repository '{}' was not found or is not accessible.",
-                spec.full_name()
-            ))
-        })?;
-
-    let canonical_repo = repo_data
-        .get("nameWithOwner")
-        .and_then(Value::as_str)
-        .map(|s| sanitize_inline(s).text)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| spec.full_name());
-
-    let nodes = repo_data
-        .get("issues")
-        .and_then(|i| i.get("nodes"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
 
     let include_lower: Vec<String> = opts
         .include_labels
@@ -373,6 +629,123 @@ fn scout_repo(
         .map(|l| l.trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty())
         .collect();
+
+    let search_terms = opts.search.as_deref().and_then(|raw| {
+        let clean = sanitize_inline(raw).text;
+        let has_token = clean
+            .split_whitespace()
+            .any(|tok| !tok.replace('"', "").is_empty());
+        has_token.then_some(clean)
+    });
+
+    if let Some(terms) = search_terms {
+        let q = build_scout_search_query(
+            &spec.owner,
+            &spec.name,
+            &terms,
+            &opts.include_labels,
+            &opts.exclude_labels,
+            opts.since_days,
+            now_unix,
+        );
+        let raw = client.graphql_query(
+            SCOUT_SEARCH_QUERY,
+            &json!({
+                "owner": spec.owner,
+                "name": spec.name,
+                "q": q,
+                "limit": limit,
+            }),
+        )?;
+        let (canonical_repo, mut nodes) = parse_search_response(&raw, &spec.full_name())?;
+
+        // If the repository was renamed and searching under the old name returned empty,
+        // retry once against the canonical `owner/name`.
+        if nodes.is_empty()
+            && !canonical_repo.eq_ignore_ascii_case(&spec.full_name())
+            && let Some((canon_owner, canon_name)) = canonical_repo.split_once('/')
+        {
+            let canon_q = build_scout_search_query(
+                canon_owner,
+                canon_name,
+                &terms,
+                &opts.include_labels,
+                &opts.exclude_labels,
+                opts.since_days,
+                now_unix,
+            );
+            let retry_raw = client.graphql_query(
+                SCOUT_SEARCH_QUERY,
+                &json!({
+                    "owner": canon_owner,
+                    "name": canon_name,
+                    "q": canon_q,
+                    "limit": limit,
+                }),
+            )?;
+            let (_, retry_nodes) = parse_search_response(&retry_raw, &canonical_repo)?;
+            nodes = retry_nodes;
+        }
+
+        let mut out = Vec::new();
+        for node in &nodes {
+            if node.is_null() {
+                continue;
+            }
+            if let Some(state) = node.get("state").and_then(Value::as_str)
+                && !state.eq_ignore_ascii_case("OPEN")
+            {
+                continue;
+            }
+            if let Some(node_repo) = node
+                .get("repository")
+                .and_then(|r| r.get("nameWithOwner"))
+                .and_then(Value::as_str)
+                && !sanitize_inline(node_repo)
+                    .text
+                    .eq_ignore_ascii_case(&canonical_repo)
+            {
+                continue;
+            }
+            if let Some(opp) = score_issue(
+                target,
+                &canonical_repo,
+                node,
+                resolved_platform,
+                opts.include_claimed,
+                opts.since_days,
+                &include_lower,
+                &exclude_lower,
+                now_unix,
+            ) {
+                out.push(opp);
+            }
+        }
+        return Ok(out);
+    }
+
+    let clean_labels: Vec<String> = opts
+        .include_labels
+        .iter()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let labels_var = if clean_labels.is_empty() {
+        Value::Null
+    } else {
+        json!(clean_labels)
+    };
+
+    let raw = client.graphql_query(
+        SCOUT_QUERY,
+        &json!({
+            "owner": spec.owner,
+            "name": spec.name,
+            "limit": limit,
+            "labels": labels_var,
+        }),
+    )?;
+    let (canonical_repo, nodes) = parse_issues_response(&raw, &spec.full_name())?;
 
     let mut out = Vec::new();
     for node in &nodes {

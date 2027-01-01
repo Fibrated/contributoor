@@ -2133,6 +2133,11 @@ fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
 
             // Scout query with 3 issues (recent bug, old bug, excluded-label bug)
             if query.contains("issues(states: OPEN, first: $limit") {
+                let now = contributoor::time::now_unix_secs();
+                let recent_created = contributoor::time::format_unix_rfc3339(now - 3 * 86_400);
+                let recent_updated = contributoor::time::format_unix_rfc3339(now - 86_400);
+                let old_created = contributoor::time::format_unix_rfc3339(now - 400 * 86_400);
+                let old_updated = contributoor::time::format_unix_rfc3339(now - 365 * 86_400);
                 return StubResponse::ok_json(
                     json!({
                         "data": {
@@ -2145,8 +2150,8 @@ fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
                                             "title": "Crash on empty input",
                                             "url": format!("https://github.com/{owner}/{name}/issues/10"),
                                             "body": "Steps to reproduce:\n1. Pass empty string.\nExpected behavior: no crash.\n```text\npanic\n```",
-                                            "createdAt": "2026-12-28T10:00:00Z",
-                                            "updatedAt": "2026-12-31T10:00:00Z",
+                                            "createdAt": recent_created,
+                                            "updatedAt": recent_updated,
                                             "author": { "login": "alice" },
                                             "assignees": { "totalCount": 0 },
                                             "labels": { "nodes": [{ "name": "bug" }, { "name": "cli" }] },
@@ -2158,8 +2163,8 @@ fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
                                             "title": "Old crash from last year",
                                             "url": format!("https://github.com/{owner}/{name}/issues/11"),
                                             "body": "Steps to reproduce:\n1. Old issue.\nExpected behavior: ok.\n```text\npanic\n```",
-                                            "createdAt": "2025-01-01T10:00:00Z",
-                                            "updatedAt": "2025-02-01T10:00:00Z",
+                                            "createdAt": old_created,
+                                            "updatedAt": old_updated,
                                             "author": { "login": "bob" },
                                             "assignees": { "totalCount": 0 },
                                             "labels": { "nodes": [{ "name": "bug" }] },
@@ -2171,8 +2176,8 @@ fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
                                             "title": "Crash in macos metal shader",
                                             "url": format!("https://github.com/{owner}/{name}/issues/12"),
                                             "body": "Steps to reproduce:\n1. Run shader.\nExpected behavior: ok.\n```text\npanic\n```",
-                                            "createdAt": "2026-12-29T10:00:00Z",
-                                            "updatedAt": "2026-12-31T10:00:00Z",
+                                            "createdAt": recent_created,
+                                            "updatedAt": recent_updated,
                                             "author": { "login": "carol" },
                                             "assignees": { "totalCount": 0 },
                                             "labels": { "nodes": [{ "name": "bug" }, { "name": "gpu" }] },
@@ -2864,4 +2869,484 @@ fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
         .as_str()
         .unwrap();
     assert_eq!(secret_uri, "pkg%3Av1/secret.rs");
+}
+
+#[test]
+fn e2e_v03_agent_ergonomics_skill_install_from_commit_draft_and_scout_search() {
+    let tmp = TempDir::new("v03-agent");
+
+    // 1. `skill print --cli` and `skill install --cli --path ...`
+    let out_cli_skill = run_cli(tmp.path(), &["skill", "print", "--cli"], &[]);
+    assert_eq!(out_cli_skill.status.code(), Some(0));
+    let skill_cli_text = String::from_utf8_lossy(&out_cli_skill.stdout);
+    assert!(skill_cli_text.contains("contributoor preflight --check-commits"));
+
+    let skill_dest = tmp.path().join("skills/pro-oss/SKILL.md");
+    let skill_dest_s = skill_dest.to_string_lossy().into_owned();
+    let out_inst = run_cli(
+        tmp.path(),
+        &[
+            "skill",
+            "install",
+            "--cli",
+            "--path",
+            &skill_dest_s,
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_inst.status.code(), Some(0));
+    let inst_v: Value = serde_json::from_slice(&out_inst.stdout).unwrap();
+    assert_eq!(inst_v["schema"], "contributoor.skill/1");
+    assert_eq!(inst_v["mode"], "cli");
+    assert_eq!(inst_v["overwritten"], false);
+    assert!(skill_dest.is_file());
+
+    // Refuse overwrite without --force, succeed with --force
+    let out_dup = run_cli(
+        tmp.path(),
+        &["skill", "install", "--path", &skill_dest_s],
+        &[],
+    );
+    assert_eq!(out_dup.status.code(), Some(2));
+    let out_force = run_cli(
+        tmp.path(),
+        &[
+            "skill",
+            "install",
+            "--path",
+            &skill_dest_s,
+            "--force",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_force.status.code(), Some(0));
+    let force_v: Value = serde_json::from_slice(&out_force.stdout).unwrap();
+    assert_eq!(force_v["mode"], "generic");
+    assert_eq!(force_v["overwritten"], true);
+
+    // 2. `preflight --from-commit`, `--draft`, and `--only-failures`
+    let repo = tmp.path().join("agent-repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo, "main");
+    git(&repo, &["checkout", "-b", "fix/agent-flow"]);
+    fs::write(repo.join("mod.rs"), "pub fn ready() -> bool { true }\n").unwrap();
+    git(&repo, &["add", "mod.rs"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "fix(core): return ready cleanly",
+            "-m",
+            "Fixes #42\n\nReturning false caused startup retry loops.\n\nRan cargo test.",
+        ],
+    );
+
+    // Clean commit with --from-commit + --only-failures: exit 0, findings empty, counts.pass preserved!
+    let out_clean = run_cli(
+        &repo,
+        &[
+            "preflight",
+            "--from-commit",
+            "--only-failures",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_clean.status.code(),
+        Some(0),
+        "clean --from-commit failed: {}",
+        String::from_utf8_lossy(&out_clean.stdout)
+    );
+    let clean_v: Value = serde_json::from_slice(&out_clean.stdout).unwrap();
+    assert_eq!(clean_v["status"], "READY");
+    assert!(clean_v["counts"]["pass"].as_u64().unwrap() >= 8);
+    assert_eq!(clean_v["findings"].as_array().unwrap().len(), 0);
+
+    // --only-failures table output is compact and omits [PASS] lines
+    let out_tbl = run_cli(&repo, &["preflight", "--from-commit", "-q"], &[]);
+    assert_eq!(out_tbl.status.code(), Some(0));
+    let tbl_s = String::from_utf8_lossy(&out_tbl.stdout);
+    assert!(!tbl_s.contains("[PASS]"));
+    assert!(tbl_s.contains("Result: READY"));
+
+    // Outside git repo, --from-commit returns exit 2
+    let non_git = tmp.path().join("no-git");
+    fs::create_dir_all(&non_git).unwrap();
+    let out_ng = run_cli(&non_git, &["preflight", "--from-commit"], &[]);
+    assert_eq!(out_ng.status.code(), Some(2));
+
+    // --draft fails with exit 2 when no draft exists
+    let out_no_draft = run_cli(&repo, &["preflight", "--draft"], &[]);
+    assert_eq!(out_no_draft.status.code(), Some(2));
+
+    // Single nested .contributoor/<slug>/PR_DRAFT.md auto-loaded by --draft
+    let draft_dir = repo.join(".contributoor/acme--demo--42");
+    fs::create_dir_all(&draft_dir).unwrap();
+    fs::write(
+        draft_dir.join("PR_DRAFT.md"),
+        "Fixes #42\n\n## Problem\nThis pull request aims to provide a comprehensive, robust fix.\n\nRan cargo test.\n",
+    )
+    .unwrap();
+    let out_draft_fail = run_cli(
+        &repo,
+        &[
+            "preflight",
+            "--from-commit",
+            "--draft",
+            "--only-failures",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_draft_fail.status.code(), Some(1));
+    let df_v: Value = serde_json::from_slice(&out_draft_fail.stdout).unwrap();
+    let df_findings = df_v["findings"].as_array().unwrap();
+    assert!(
+        df_findings.iter().all(|f| f["severity"] != "PASS"),
+        "--only-failures leaked PASS finding: {df_v}"
+    );
+    assert!(
+        df_findings.iter().any(|f| f["check"] == "anti-slop-prose"),
+        "expected anti-slop-prose from auto-loaded PR_DRAFT.md: {df_v}"
+    );
+
+    // Two drafts -> exit 2 advising --body-file
+    let draft_dir2 = repo.join(".contributoor/acme--demo--99");
+    fs::create_dir_all(&draft_dir2).unwrap();
+    fs::write(
+        draft_dir2.join("PR_DRAFT.md"),
+        "Fixes #99\nRan cargo test.\n",
+    )
+    .unwrap();
+    let out_ambig = run_cli(&repo, &["preflight", "--draft"], &[]);
+    assert_eq!(out_ambig.status.code(), Some(2));
+
+    // 3. `scout` server-side GraphQL `labels: $labels` AND `--search` GraphQL `search(type: ISSUE)`
+    let seen_labels = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_search_q = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_labels_srv = Arc::clone(&seen_labels);
+    let seen_search_q_srv = Arc::clone(&seen_search_q);
+
+    let srv = LoopbackServer::start(move |req| {
+        if req.path == "/graphql" {
+            let payload: Value = serde_json::from_str(&req.body).unwrap();
+            let query = payload["query"].as_str().unwrap();
+            if query.contains("search(query: $q, type: ISSUE") {
+                let owner = payload["variables"]["owner"].as_str().unwrap_or("");
+                let name = payload["variables"]["name"].as_str().unwrap_or("");
+                if owner == "missing" {
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": null,
+                                "search": { "nodes": [] }
+                            },
+                            "errors": [{
+                                "type": "NOT_FOUND",
+                                "path": ["repository"],
+                                "message": "Could not resolve to a Repository."
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                if owner == "search-err" {
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": { "nameWithOwner": "search-err/repo" },
+                                "search": { "nodes": null }
+                            },
+                            "errors": [{
+                                "type": "SERVICE_UNAVAILABLE",
+                                "path": ["search", "nodes"],
+                                "message": "Upstream search temporarily unavailable."
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                if owner == "repo-err" {
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": null,
+                                "search": { "nodes": [] }
+                            },
+                            "errors": [{
+                                "type": "SERVICE_UNAVAILABLE",
+                                "path": ["repository"],
+                                "message": "Backend timeout resolving repository."
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                let q = payload["variables"]["q"].as_str().unwrap_or("").to_string();
+                *seen_search_q_srv.lock().unwrap() = q;
+                let now = contributoor::time::now_unix_secs();
+                let recent_created = contributoor::time::format_unix_rfc3339(now - 3 * 86_400);
+                let recent_updated = contributoor::time::format_unix_rfc3339(now - 86_400);
+                return StubResponse::ok_json(
+                    json!({
+                        "data": {
+                            "repository": { "nameWithOwner": format!("{owner}/{name}") },
+                            "search": {
+                                "nodes": [
+                                    {
+                                        "number": 501,
+                                        "state": "OPEN",
+                                        "title": "Crash on Windows panic path",
+                                        "url": "https://github.com/org/bigrepo/issues/501",
+                                        "body": "Steps to reproduce:\n1. Run on Windows.\nExpected behavior: no panic.\n```text\npanic\n```",
+                                        "createdAt": recent_created,
+                                        "updatedAt": recent_updated,
+                                        "repository": { "nameWithOwner": "org/bigrepo" },
+                                        "author": { "login": "alice" },
+                                        "assignees": { "totalCount": 0 },
+                                        "labels": { "nodes": [{ "name": "bug" }] },
+                                        "comments": { "totalCount": 0, "nodes": [] },
+                                        "timelineItems": { "nodes": [] }
+                                    },
+                                    {
+                                        "number": 599,
+                                        "state": "CLOSED",
+                                        "title": "Closed issue must be dropped",
+                                        "url": "https://github.com/org/bigrepo/issues/599",
+                                        "body": "Steps to reproduce:\n1. Crash.\nExpected behavior: ok.\n```text\npanic\n```",
+                                        "createdAt": recent_created,
+                                        "updatedAt": recent_updated,
+                                        "repository": { "nameWithOwner": "org/bigrepo" },
+                                        "author": { "login": "alice" },
+                                        "assignees": { "totalCount": 0 },
+                                        "labels": { "nodes": [{ "name": "bug" }] },
+                                        "comments": { "totalCount": 0, "nodes": [] },
+                                        "timelineItems": { "nodes": [] }
+                                    },
+                                    {
+                                        "number": 600,
+                                        "state": "OPEN",
+                                        "title": "Out-of-repo issue must be dropped",
+                                        "url": "https://github.com/evil/other/issues/600",
+                                        "body": "Steps to reproduce:\n1. Crash.\nExpected behavior: ok.\n```text\npanic\n```",
+                                        "createdAt": recent_created,
+                                        "updatedAt": recent_updated,
+                                        "repository": { "nameWithOwner": "evil/other" },
+                                        "author": { "login": "alice" },
+                                        "assignees": { "totalCount": 0 },
+                                        "labels": { "nodes": [{ "name": "bug" }] },
+                                        "comments": { "totalCount": 0, "nodes": [] },
+                                        "timelineItems": { "nodes": [] }
+                                    }
+                                ]
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if query.contains("issues(states: OPEN, first: $limit") {
+                let owner = payload["variables"]["owner"].as_str().unwrap_or("");
+                if owner == "issues-err" {
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": {
+                                    "nameWithOwner": "issues-err/repo",
+                                    "issues": null
+                                }
+                            },
+                            "errors": [{
+                                "type": "SERVICE_UNAVAILABLE",
+                                "path": ["repository", "issues"],
+                                "message": "Issues resolver temporarily unavailable."
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                if let Some(arr) = payload["variables"]["labels"].as_array() {
+                    let mut guard = seen_labels_srv.lock().unwrap();
+                    *guard = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect();
+                }
+                let now = contributoor::time::now_unix_secs();
+                let recent_created = contributoor::time::format_unix_rfc3339(now - 2 * 86_400);
+                let recent_updated = contributoor::time::format_unix_rfc3339(now - 86_400);
+                return StubResponse::ok_json(
+                    json!({
+                        "data": {
+                            "repository": {
+                                "nameWithOwner": "org/bigrepo",
+                                "issues": {
+                                    "nodes": [{
+                                        "number": 502,
+                                        "title": "Crash in parser on Windows",
+                                        "url": "https://github.com/org/bigrepo/issues/502",
+                                        "body": "Steps to reproduce:\n1. Parse empty.\nExpected behavior: ok.\n```text\nerror: eof\n```",
+                                        "createdAt": recent_created,
+                                        "updatedAt": recent_updated,
+                                        "author": { "login": "bob" },
+                                        "assignees": { "totalCount": 0 },
+                                        "labels": { "nodes": [{ "name": "bug" }] },
+                                        "comments": { "totalCount": 0, "nodes": [] },
+                                        "timelineItems": { "nodes": [] }
+                                    }]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        StubResponse::not_found()
+    });
+    let api = srv.base_url().to_string();
+    let envs = [
+        ("CONTRIBUTOOR_TRANSPORT", "http"),
+        ("CONTRIBUTOOR_GITHUB_API_URL", api.as_str()),
+    ];
+
+    // Label filter passed server-side via GraphQL `$labels`
+    let out_lbl = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "scout",
+            "org/bigrepo",
+            "--label",
+            "bug",
+            "--label",
+            "help wanted",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(out_lbl.status.code(), Some(0));
+    assert_eq!(
+        *seen_labels.lock().unwrap(),
+        vec!["bug".to_string(), "help wanted".to_string()]
+    );
+
+    // Keyword search across all open issues via `--search`
+    let out_srch = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "scout",
+            "org/bigrepo",
+            "--search",
+            "windows panic repo:evil/other",
+            "--label",
+            "bug",
+            "--exclude-label",
+            "gpu",
+            "--since",
+            "30",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(out_srch.status.code(), Some(0));
+    let srch_v: Value = serde_json::from_slice(&out_srch.stdout).unwrap();
+    assert_eq!(srch_v["count"], 1);
+    assert_eq!(srch_v["opportunities"][0]["number"], 501);
+    let captured_q = seen_search_q.lock().unwrap().clone();
+    assert!(captured_q.contains("repo:org/bigrepo is:issue is:open"));
+    assert!(captured_q.contains("\"repo:evil/other\""));
+    assert!(captured_q.contains("label:\"bug\""));
+    assert!(captured_q.contains("-label:\"gpu\""));
+
+    // Nonexistent repo under --search returns exit 2 (NotFound)
+    let out_missing = run_cli(
+        tmp.path(),
+        &["--no-cache", "scout", "missing/repo", "--search", "panic"],
+        &envs,
+    );
+    assert_eq!(out_missing.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_missing.stderr).contains("was not found"),
+        "expected NotFound for missing/repo, got: {}",
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+
+    // Partial GraphQL error on search resolver must fail with exit 2 (never silent 0 results)
+    let out_serr = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "scout",
+            "search-err/repo",
+            "--search",
+            "panic",
+        ],
+        &envs,
+    );
+    assert_eq!(out_serr.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_serr.stderr)
+            .contains("Upstream search temporarily unavailable"),
+        "expected partial search error, got: {}",
+        String::from_utf8_lossy(&out_serr.stderr)
+    );
+
+    // Transient GraphQL error on repository resolver must NOT be misreported as NotFound
+    let out_rerr = run_cli(
+        tmp.path(),
+        &["--no-cache", "scout", "repo-err/repo", "--search", "panic"],
+        &envs,
+    );
+    assert_eq!(out_rerr.status.code(), Some(2));
+    let rerr_s = String::from_utf8_lossy(&out_rerr.stderr);
+    assert!(
+        rerr_s.contains("Backend timeout resolving repository")
+            && !rerr_s.contains("was not found"),
+        "expected transient GraphQL error, not NotFound: {rerr_s}"
+    );
+
+    // Partial GraphQL error on non-search SCOUT_QUERY must fail with exit 2 (never silent 0 results)
+    let out_ierr = run_cli(
+        tmp.path(),
+        &["--no-cache", "scout", "issues-err/repo", "--label", "bug"],
+        &envs,
+    );
+    assert_eq!(out_ierr.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_ierr.stderr)
+            .contains("Issues resolver temporarily unavailable"),
+        "expected partial issues query error, got: {}",
+        String::from_utf8_lossy(&out_ierr.stderr)
+    );
+
+    // Quote-only / ZWSP-only --search falls back to normal SCOUT_QUERY (returns #502, not #501)
+    let out_blank_search = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "scout",
+            "org/bigrepo",
+            "--search",
+            "\"\" \u{200B}",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(out_blank_search.status.code(), Some(0));
+    let bs_v: Value = serde_json::from_slice(&out_blank_search.stdout).unwrap();
+    assert_eq!(bs_v["opportunities"][0]["number"], 502);
 }

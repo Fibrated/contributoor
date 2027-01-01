@@ -31,6 +31,10 @@ inputs:
     description: "Treat WARN findings as failure (exit code 1)."
     required: false
     default: "false"
+  only-failures:
+    description: "Omit PASS findings from table, markdown, and json outputs (requires contributoor v0.3.0+)."
+    required: false
+    default: "false"
   check-commits:
     description: "Check every commit subject against the repository title convention."
     required: false
@@ -72,6 +76,7 @@ runs:
         INPUT_BODY: ${{ inputs.body }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_ONLY_FAILURES: ${{ inputs.only-failures }}
         INPUT_CHECK_COMMITS: ${{ inputs.check-commits }}
         INPUT_REQUIRE_DCO: ${{ inputs.require-dco }}
         INPUT_SKIP_BOTS: ${{ inputs.skip-bots }}
@@ -243,6 +248,9 @@ runs:
 
         if [[ "${INPUT_STRICT}" == "true" ]]; then
           ARGS+=("--strict")
+        fi
+        if [[ "${INPUT_ONLY_FAILURES}" == "true" ]]; then
+          ARGS+=("--only-failures")
         fi
         if [[ "${INPUT_CHECK_COMMITS}" == "true" ]]; then
           ARGS+=("--check-commits")

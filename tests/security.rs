@@ -22,6 +22,7 @@ use contributoor::sanitize::{
     fence_untrusted, resolve_confined_path, strip_invisible, validate_relative_path_syntax,
     validate_safe_slug,
 };
+use contributoor::scout::build_scout_search_query;
 use contributoor::target::parse_target_spec;
 use contributoor::time::parse_iso8601_unix;
 
@@ -1181,4 +1182,209 @@ fn v02_security_pr_url_validation_rule_keys_and_base_branch_isolation() {
         Some(2),
         "JSON contract with max_lines=0 must fail with exit 2"
     );
+
+    // 10. v0.3.0 scout search qualifier/boolean/flag neutralization & extreme --since clamping.
+    let q = build_scout_search_query(
+        "astral-sh",
+        "ruff",
+        "repo:evil/other org:attacker -is:open panic OR crash NOT --strict (foo) \"unclosed",
+        &["bug".into(), "help wanted".into()],
+        &["wont\"fix".into()],
+        Some(u64::MAX),
+        1_800_000_000,
+    );
+    assert!(q.starts_with("repo:astral-sh/ruff is:issue is:open sort:updated-desc "));
+    for quoted in [
+        "\"repo:evil/other\"",
+        "\"org:attacker\"",
+        "\"-is:open\"",
+        "\"OR\"",
+        "\"NOT\"",
+        "\"--strict\"",
+        "\"(foo)\"",
+    ] {
+        assert!(
+            q.contains(quoted),
+            "missing neutralized token {quoted} in {q}"
+        );
+    }
+    assert!(q.contains("label:\"bug\",\"help wanted\""), "got: {q}");
+    assert!(q.contains("-label:\"wontfix\""), "got: {q}");
+    assert!(q.contains("unclosed"), "got: {q}");
+
+    // 11. v0.3.0 Pass-2: Trailing backslash quote-escape neutralization in scout search & labels.
+    let q_bs = build_scout_search_query(
+        "astral-sh",
+        "ruff",
+        r"a:\ OR repo:evil/other C:\Users\ panic",
+        &[r"foo\".into()],
+        &[r"bar\".into()],
+        None,
+        1_800_000_000,
+    );
+    assert!(q_bs.contains(r#""a:\\""#), "got: {q_bs}");
+    assert!(q_bs.contains(r#""OR""#), "got: {q_bs}");
+    assert!(q_bs.contains(r#""repo:evil/other""#), "got: {q_bs}");
+    assert!(q_bs.contains(r#""C:\\Users\\""#), "got: {q_bs}");
+    assert!(q_bs.contains(r#"label:"foo\\""#), "got: {q_bs}");
+    assert!(q_bs.contains(r#"-label:"bar\\""#), "got: {q_bs}");
+    // Verify quote parity: every quote is balanced and no odd backslash precedes `"`.
+    assert_eq!(
+        q_bs.matches('"').count() % 2,
+        0,
+        "unbalanced quotes: {q_bs}"
+    );
+
+    // 12. v0.3.0 Pass-2: `--draft` enforces symlink confinement, size cap, and non-shadowing ambiguity.
+    let draft_repo = tmp.path().join("draft-sec");
+    fs::create_dir_all(draft_repo.join(".contributoor/sub")).unwrap();
+    common::init_git_repo(&draft_repo, "main");
+    common::git(&draft_repo, &["checkout", "-b", "fix/draft-sec"]);
+    fs::write(draft_repo.join("f.txt"), "ok\n").unwrap();
+    common::git(&draft_repo, &["add", "f.txt"]);
+    common::git(&draft_repo, &["commit", "-m", "fix(core): test"]);
+
+    // 12a. Direct `.contributoor/PR_DRAFT.md` must NOT silently shadow `.contributoor/sub/PR_DRAFT.md`.
+    fs::write(
+        draft_repo.join(".contributoor/PR_DRAFT.md"),
+        "## Problem\nDirect.\n\n## Verification\nRan cargo test.\n",
+    )
+    .unwrap();
+    fs::write(
+        draft_repo.join(".contributoor/sub/PR_DRAFT.md"),
+        "## Problem\nSub.\n\n## Verification\nRan cargo test.\n",
+    )
+    .unwrap();
+    let out_ambig = common::run_cli(
+        &draft_repo,
+        &["preflight", "--draft", "--title", "fix(core): test"],
+        &[],
+    );
+    assert_eq!(
+        out_ambig.status.code(),
+        Some(2),
+        "expected ambiguity exit 2 when both direct and subdir PR_DRAFT.md exist"
+    );
+
+    // 12b. >1 MiB PR_DRAFT.md must be rejected cleanly with exit 2.
+    fs::remove_file(draft_repo.join(".contributoor/sub/PR_DRAFT.md")).unwrap();
+    fs::write(
+        draft_repo.join(".contributoor/PR_DRAFT.md"),
+        "a".repeat(1024 * 1024 + 64),
+    )
+    .unwrap();
+    let out_big = common::run_cli(
+        &draft_repo,
+        &["preflight", "--draft", "--title", "fix(core): test"],
+        &[],
+    );
+    assert_eq!(
+        out_big.status.code(),
+        Some(2),
+        "expected >1 MiB PR_DRAFT.md to be rejected with exit 2"
+    );
+
+    // 12c. Symlinked PR_DRAFT.md pointing outside repo must be refused (exit 2).
+    fs::remove_file(draft_repo.join(".contributoor/PR_DRAFT.md")).unwrap();
+    let outside = tmp.path().join("outside-secret.txt");
+    fs::write(&outside, "<!-- SECRET_PLACEHOLDER -->\n").unwrap();
+    #[cfg(unix)]
+    let sym_created =
+        std::os::unix::fs::symlink(&outside, draft_repo.join(".contributoor/PR_DRAFT.md")).is_ok();
+    #[cfg(windows)]
+    let sym_created =
+        std::os::windows::fs::symlink_file(&outside, draft_repo.join(".contributoor/PR_DRAFT.md"))
+            .is_ok();
+    if sym_created {
+        let out_sym = common::run_cli(
+            &draft_repo,
+            &["preflight", "--draft", "--title", "fix(core): test"],
+            &[],
+        );
+        assert_eq!(
+            out_sym.status.code(),
+            Some(2),
+            "symlinked PR_DRAFT.md must be refused with exit 2"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out_sym.stdout),
+            String::from_utf8_lossy(&out_sym.stderr)
+        );
+        assert!(
+            !combined.contains("SECRET_PLACEHOLDER"),
+            "outside file content leaked: {combined}"
+        );
+    }
+
+    // 13. v0.3.0 Pass-2: `skill install` rejects empty `--path` (no CWD temp files) and existing directories.
+    let empty_cwd = tmp.path().join("empty-cwd");
+    fs::create_dir_all(&empty_cwd).unwrap();
+    let out_empty = common::run_cli(&empty_cwd, &["skill", "install", "--path", ""], &[]);
+    assert_eq!(out_empty.status.code(), Some(2));
+    assert_eq!(
+        fs::read_dir(&empty_cwd).unwrap().count(),
+        0,
+        "empty --path must not create temp files in CWD"
+    );
+
+    let dir_s = empty_cwd.to_string_lossy().into_owned();
+    let out_dir = common::run_cli(&empty_cwd, &["skill", "install", "--path", &dir_s], &[]);
+    assert_eq!(out_dir.status.code(), Some(2));
+    let dir_err = String::from_utf8_lossy(&out_dir.stderr);
+    assert!(
+        dir_err.contains("directory") && !dir_err.contains("--force"),
+        "expected directory error without --force suggestion, got: {dir_err}"
+    );
+
+    // 14. v0.3.0 Pass-3: trailing `/.` directory paths and directory symlinks/junctions are rejected.
+    let dot_cwd = tmp.path().join("dot-cwd");
+    fs::create_dir_all(&dot_cwd).unwrap();
+    let out_dot = common::run_cli(&dot_cwd, &["skill", "install", "--path", "sub/dir/."], &[]);
+    assert_eq!(out_dot.status.code(), Some(2));
+    assert_eq!(
+        fs::read_dir(&dot_cwd).unwrap().count(),
+        0,
+        "trailing /. path must not create parent dirs or files"
+    );
+
+    let real_target_dir = dot_cwd.join("real_dir");
+    fs::create_dir_all(&real_target_dir).unwrap();
+    let dir_link = dot_cwd.join("dir_link");
+    #[cfg(unix)]
+    let dir_link_created = std::os::unix::fs::symlink(&real_target_dir, &dir_link).is_ok();
+    #[cfg(windows)]
+    let dir_link_created = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &dir_link.to_string_lossy(),
+            &real_target_dir.to_string_lossy(),
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if dir_link_created {
+        let link_s = dir_link.to_string_lossy().into_owned();
+        let out_link = common::run_cli(
+            &dot_cwd,
+            &["skill", "install", "--path", &link_s, "--force"],
+            &[],
+        );
+        assert_eq!(out_link.status.code(), Some(2));
+        let link_err = String::from_utf8_lossy(&out_link.stderr);
+        assert!(
+            link_err.contains("directory"),
+            "expected directory rejection for dir symlink/junction, got: {link_err}"
+        );
+        assert!(
+            dir_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+                || dir_link.is_dir(),
+            "directory symlink/junction must remain intact"
+        );
+    }
 }
