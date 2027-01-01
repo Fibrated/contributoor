@@ -12,7 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::brand::{REPO_CONTRACT_PATHS, schema_id};
+use crate::brand::{DEFAULT_BRIEF_DIR, REPO_CONTRACT_PATHS, schema_id};
 use crate::contract::{
     LoadedLocalContract, RuleLevel, conventional_title_re, dco_signoff_re, is_single_scope,
     issue_link_re, load_contract_from_toml_str, load_local_contract,
@@ -195,6 +195,8 @@ pub struct PreflightRequest {
     pub contract_path: Option<PathBuf>,
     pub title: Option<String>,
     pub body: Option<String>,
+    pub from_commit: bool,
+    pub use_draft: bool,
     pub require_issue: Option<bool>,
     pub single_scope: Option<bool>,
     pub check_commits: Option<bool>,
@@ -221,7 +223,8 @@ struct CommitInfo {
 }
 
 pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError> {
-    let has_text_inputs = req.title.is_some() || req.body.is_some();
+    let has_text_inputs =
+        !req.from_commit && (req.title.is_some() || req.body.is_some() || req.use_draft);
 
     let resolved_git = if let Some(ref explicit) = req.repo_path {
         Some(discover_git_context(explicit)?)
@@ -269,6 +272,7 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
     let mut used_base_ref = None;
     let mut primary_file = None;
     let mut check_locations = BTreeMap::new();
+    let mut head_commit: Option<(String, String)> = None;
 
     if let Some((ref root, ref branch)) = resolved_git {
         let git_out = check_git_repo(
@@ -296,17 +300,44 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
         used_base_ref = Some(git_out.base_ref);
         primary_file = git_out.primary_file;
         check_locations = git_out.check_locations;
+        head_commit = git_out.head_commit;
         findings.extend(git_out.findings);
     }
 
-    if let Some(ref title) = req.title {
+    let draft_body = if req.use_draft {
+        let search_root = resolved_git
+            .as_ref()
+            .map(|(r, _)| r.as_path())
+            .unwrap_or_else(|| Path::new("."));
+        Some(read_auto_draft_body(search_root)?)
+    } else {
+        None
+    };
+
+    let effective_title = req.title.clone().or_else(|| {
+        if req.from_commit {
+            head_commit.as_ref().map(|(s, _)| s.clone())
+        } else {
+            None
+        }
+    });
+
+    let effective_body = req.body.clone().or(draft_body).or_else(|| {
+        if req.from_commit {
+            head_commit.as_ref().map(|(_, b)| b.clone())
+        } else {
+            None
+        }
+    });
+
+    if let Some(ref title) = effective_title {
         findings.extend(check_title(title, conventional_titles, single_scope));
     }
 
-    if let Some(ref body) = req.body {
+    if let Some(ref body) = effective_body {
         findings.extend(check_body(
             body,
-            req.title.as_deref(),
+            effective_title.as_deref(),
             require_issue,
             req.allow_long,
             max_body_words,
@@ -316,7 +347,7 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
 
     if findings.is_empty() {
         return Err(AppError::Usage(
-            "Nothing to check; run inside a git repository or pass --repo, --pr, --title, or --body-file."
+            "Nothing to check; run inside a git repository or pass --repo, --pr, --title, --body-file, or --draft."
                 .into(),
         ));
     }
@@ -332,6 +363,161 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
         contract.source,
     )
     .with_locations(primary_file, check_locations))
+}
+
+fn read_auto_draft_body(search_root: &Path) -> Result<String, AppError> {
+    const MAX_DRAFT_BYTES: u64 = 1024 * 1024;
+
+    let brief_root = search_root.join(DEFAULT_BRIEF_DIR);
+    match std::fs::symlink_metadata(&brief_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::Security(format!(
+                    "Refused symlinked brief directory '{}'; pass --body-file <path> explicitly if intended.",
+                    brief_root.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(AppError::NotFound(format!(
+                    "Couldn't find PR_DRAFT.md under '{}'; run `contributoor brief <owner/repo#N>` first or pass --body-file <path>.",
+                    brief_root.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::NotFound(format!(
+                "Couldn't find PR_DRAFT.md under '{}'; run `contributoor brief <owner/repo#N>` first or pass --body-file <path>.",
+                brief_root.display()
+            )));
+        }
+        Err(e) => {
+            return Err(AppError::Io(format!(
+                "Couldn't inspect brief directory '{}': {e}",
+                brief_root.display()
+            )));
+        }
+    }
+
+    let mut found = Vec::new();
+    let direct = brief_root.join("PR_DRAFT.md");
+    if let Ok(meta) = std::fs::symlink_metadata(&direct) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::Security(format!(
+                "Refused symlinked PR draft '{}'; pass --body-file <path> explicitly if intended.",
+                direct.display()
+            )));
+        }
+        if meta.is_file() {
+            found.push(direct);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&brief_root) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // `DirEntry::file_type` does not follow symlinks; skip symlinked subdirs.
+            if !ft.is_dir() {
+                continue;
+            }
+            let p = entry.path().join("PR_DRAFT.md");
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::Security(format!(
+                        "Refused symlinked PR draft '{}'; pass --body-file <path> explicitly if intended.",
+                        p.display()
+                    )));
+                }
+                if meta.is_file() {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found.sort();
+
+    let chosen = match found.len() {
+        0 => {
+            return Err(AppError::NotFound(format!(
+                "Couldn't find PR_DRAFT.md under '{}'; run `contributoor brief <owner/repo#N>` first or pass --body-file <path>.",
+                brief_root.display()
+            )));
+        }
+        1 => found.into_iter().next().expect("exactly one draft"),
+        n => {
+            let list = found
+                .iter()
+                .take(5)
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::Usage(format!(
+                "Found {n} PR_DRAFT.md files under '{}' ({list}); pass --body-file <path> to pick one.",
+                brief_root.display()
+            )));
+        }
+    };
+
+    let canon_root = search_root.canonicalize().map_err(|e| {
+        AppError::Io(format!(
+            "Couldn't resolve search root '{}': {e}",
+            search_root.display()
+        ))
+    })?;
+    let canon_file = chosen.canonicalize().map_err(|e| {
+        AppError::Io(format!(
+            "Couldn't resolve PR draft '{}': {e}",
+            chosen.display()
+        ))
+    })?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(AppError::Security(format!(
+            "Refused PR draft '{}' because it resolves outside '{}'.",
+            chosen.display(),
+            search_root.display()
+        )));
+    }
+
+    let file = std::fs::File::open(&canon_file).map_err(|e| {
+        AppError::Io(format!(
+            "Couldn't read PR draft '{}': {e}",
+            chosen.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        AppError::Io(format!(
+            "Couldn't inspect PR draft '{}': {e}",
+            chosen.display()
+        ))
+    })?;
+    if meta.len() > MAX_DRAFT_BYTES {
+        return Err(AppError::Usage(format!(
+            "PR draft '{}' exceeds 1 MiB limit; trim it or pass --body-file <path>.",
+            chosen.display()
+        )));
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_DRAFT_BYTES as usize));
+    file.take(MAX_DRAFT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            AppError::Io(format!(
+                "Couldn't read PR draft '{}': {e}",
+                chosen.display()
+            ))
+        })?;
+    if raw.len() as u64 > MAX_DRAFT_BYTES {
+        return Err(AppError::Usage(format!(
+            "PR draft '{}' exceeds 1 MiB limit; trim it or pass --body-file <path>.",
+            chosen.display()
+        )));
+    }
+    String::from_utf8(raw).map_err(|e| {
+        AppError::Io(format!(
+            "PR draft '{}' is not valid UTF-8: {e}",
+            chosen.display()
+        ))
+    })
 }
 
 /// Strictly read-only remote pull request audit using `GitHubTransport`.
@@ -769,9 +955,12 @@ pub fn run_pr_preflight(
     ));
 
     let raw_pr_body = pr.get("body").and_then(Value::as_str).unwrap_or("");
-    let effective_body = match req.body {
-        Some(ref b) => b.clone(),
-        None => strip_invisible(raw_pr_body).text,
+    let effective_body = if let Some(ref b) = req.body {
+        b.clone()
+    } else if req.use_draft {
+        read_auto_draft_body(Path::new("."))?
+    } else {
+        strip_invisible(raw_pr_body).text
     };
     findings.extend(check_body(
         &effective_body,
@@ -1251,6 +1440,7 @@ struct GitCheckOutput {
     findings: Vec<PreflightFinding>,
     primary_file: Option<String>,
     check_locations: BTreeMap<String, String>,
+    head_commit: Option<(String, String)>,
 }
 
 fn check_git_repo(
@@ -1461,6 +1651,7 @@ fn check_git_repo(
             findings,
             primary_file: None,
             check_locations,
+            head_commit: None,
         });
     }
 
@@ -1765,11 +1956,14 @@ fn check_git_repo(
         findings.push(guard_finding);
     }
 
+    let head_commit = commits.first().map(|c| (c.subject.clone(), c.body.clone()));
+
     Ok(GitCheckOutput {
         base_ref: safe_base_ref,
         findings,
         primary_file,
         check_locations,
+        head_commit,
     })
 }
 

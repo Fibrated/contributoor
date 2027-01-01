@@ -19,6 +19,35 @@ jobs:
         with:
           command: check
 
+  preflight:
+    name: PR preflight gate (dogfood action.yml)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: gate
+        uses: ./
+        with:
+          check-commits: "true"
+          sarif-file: contributoor-preflight.sarif
+
+      - name: Verify generated SARIF 2.1.0 output
+        if: steps.gate.outputs.status != 'SKIPPED'
+        run: |
+          python3 -c '
+          import json
+          d = json.load(open("contributoor-preflight.sarif"))
+          assert d["version"] == "2.1.0", d["version"]
+          results = d["runs"][0]["results"]
+          for r in results:
+              uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+              assert uri and not uri.startswith("/") and ".." not in uri, uri
+          print(f"SARIF 2.1.0 valid ({len(results)} non-PASS finding(s))")
+          '
+
   check:
     name: Build, test, and guardrails (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -75,26 +104,4 @@ jobs:
           "$BIN" doctor --offline --format json >/dev/null
           "$BIN" completions bash >/dev/null
           "$BIN" skill print >/dev/null
-
-      - name: Dogfood preflight on pull request
-        if: github.event_name == 'pull_request' && runner.os == 'Linux' && !endsWith(github.event.pull_request.user.login, '[bot]')
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_REF: origin/${{ github.base_ref }}
-        run: |
-          BASE_CONTRACT="$(mktemp)"
-          trap 'rm -f "$BASE_CONTRACT"' EXIT
-          if ! git show "${BASE_REF}:.github/contributoor.toml" > "$BASE_CONTRACT" 2>/dev/null; then
-            : > "$BASE_CONTRACT"
-          fi
-          git checkout --detach "$PR_HEAD_SHA"
-          printf '%s' "$PR_BODY" | target/release/contributoor preflight \
-            --base "$BASE_REF" \
-            --contract "$BASE_CONTRACT" \
-            --allow-detached \
-            --check-commits \
-            --title="$PR_TITLE" \
-            --body-file - \
-            --format github
+          "$BIN" skill print --cli >/dev/null

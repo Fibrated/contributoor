@@ -74,7 +74,25 @@ jobs:
           strict: "false"
 ```
 
-Optional inputs: `version` (default `latest`), `base`, `title`, `body`, `format` (`github|sarif|table|markdown|json`), `strict`, `check-commits`, `require-dco`, `skip-bots` (default `true`), `run-guardrails` (default `false`), and `sarif-file` (for GitHub Code Scanning uploads).
+Optional inputs: `version` (default `latest`), `base`, `title`, `body`, `format` (`github|sarif|table|markdown|json`), `strict`, `only-failures`, `check-commits`, `require-dco`, `skip-bots` (default `true`), `run-guardrails` (default `false`), and `sarif-file` (for GitHub Code Scanning uploads).
+
+## Using with Coding Agents
+
+`contributoor` is designed for both humans and coding agents (Claude Code, Codex, OpenCode, Gemini CLI): every command emits versioned JSON (`--format json`), uses clean exit codes (`0` pass / `1` blocked / `2` error), strips Trojan-Source bidi controls, and fences untrusted GitHub text in `brief`.
+
+Install the CLI-integrated contributor skill in one command:
+
+```sh
+contributoor skill install --cli --target agents   # or: --target claude | --target codex
+```
+
+Or add this snippet to your project's `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+Before opening a pull request, run:
+`contributoor preflight --check-commits --from-commit --only-failures --format json`
+Fix every `FAIL` finding (and verify `git diff` is clean and minimal) before pushing.
+```
 
 ## Commands
 
@@ -84,15 +102,15 @@ All target-taking commands accept `owner/repo`, `owner/repo#123`, or full GitHub
 |---|---|
 | `contributoor targets` | List bundled presets (`small-teams`, `rust`, `python`, `typescript`) or user `targets.toml` |
 | `contributoor health [TARGET ...]` | Parallel receptiveness scoring (`0-100`, `PRIME\|GOOD\|SELECTIVE\|HARD`) with `--explain` |
-| `contributoor scout [TARGET ...]` | Parallel open-issue ranking (`--weighted`, `--since`, `--label`, `--exclude-label`, `--platform`) |
+| `contributoor scout [TARGET ...]` | Parallel open-issue ranking (`--search`, `--weighted`, `--since`, `--label`, `--exclude-label`, `--platform`) |
 | `contributoor rules <target>` | Synthesize a repo's PR contract (titles, headings, DCO, workspace scopes, CLA/triage workflows) |
 | `contributoor brief <target>` | Write sanitized `BRIEF.md`, tailored `PR_DRAFT.md`, and `contract.json` into `.contributoor/` |
-| `contributoor preflight` | Deterministic local or remote (`--pr`) PR quality gate with commit, DCO, secret, path, and anti-slop checks |
+| `contributoor preflight` | Local or remote (`--pr`) PR gate (`--check-commits`, `--require-dco`, `--from-commit`, `--draft`, `--only-failures`, `--sarif-out`) |
 | `contributoor ledger` | Track local contributions (`add`, `list`, `update`, `stats`, read-only `sync`) |
 | `contributoor doctor` | Verify `git`/`gh`, active transport, live GitHub rate-limit budget, cache/state paths, and repo contract |
 | `contributoor init` | Bootstrap user `targets.toml` or repository `.github/contributoor.toml` (`--contract`) |
 | `contributoor completions <shell>` | Print shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
-| `contributoor skill print` | Output an optional standalone pro-OSS contribution `SKILL.md` |
+| `contributoor skill` | Print (`print [--cli]`) or install (`install [--cli]`) the pro-OSS `SKILL.md` |
 
 ## Usage Examples
 
@@ -109,6 +127,9 @@ contributoor health astral-sh/ruff sharkdp/fd --explain
 # Rank open issues with zero competing PRs, weighted by repo receptiveness
 contributoor scout --preset small-teams --weighted --since 30 --label bug --explain
 
+# Search across all open issues in a large repo by keywords
+contributoor scout astral-sh/ruff --search "windows panic" --label bug --format json
+
 # Synthesize a repo's empirical PR contract as text, JSON, or .github/contributoor.toml
 contributoor rules astral-sh/ruff --format toml
 
@@ -117,7 +138,8 @@ contributoor brief owner/repo#123
 
 # Run local PR preflight gate (works zero-flag from any subdirectory or git worktree)
 contributoor preflight
-contributoor preflight --check-commits --title "fix(cli): quote windows paths" --body-file PR_DRAFT.md --strict
+contributoor preflight --check-commits --draft --title "fix(cli): quote windows paths" --only-failures
+contributoor preflight --check-commits --from-commit --only-failures --format json
 
 # Audit an existing GitHub pull request strictly read-only
 contributoor preflight --pr owner/repo#42 --check-commits
