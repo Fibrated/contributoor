@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 use crate::brand::{APP_NAME, APP_VERSION, schema_id};
 use crate::brief::BriefOutput;
 use crate::contract::RepoContract;
+use crate::doctor::DoctorReport;
 use crate::error::AppError;
 use crate::health::{HealthWarning, RepoHealth};
-use crate::ledger::{LedgerEntry, LedgerStats, Stage};
+use crate::ledger::{LedgerEntry, LedgerStats, LedgerSyncReport, Stage};
 use crate::preflight::{PreflightReport, Severity};
 use crate::scout::IssueOpportunity;
 use crate::target::TargetRepo;
@@ -356,6 +357,10 @@ pub fn format_rules_text(c: &RepoContract) -> String {
             }
         ),
         format!(
+            "DCO sign-off:         {}",
+            if c.require_dco { "yes" } else { "optional" }
+        ),
+        format!(
             "Changesets allowed:   {}",
             if c.allow_changesets { "yes" } else { "no" }
         ),
@@ -376,6 +381,12 @@ pub fn format_rules_text(c: &RepoContract) -> String {
             c.recurring_headings.join(", ")
         ));
     }
+    if !c.workspace_scopes.is_empty() {
+        lines.push(format!(
+            "Workspace scopes:     {}",
+            c.workspace_scopes.join(", ")
+        ));
+    }
     if !c.guardrails_scripts.is_empty() {
         lines.push(format!(
             "Guardrails scripts:   {}",
@@ -393,6 +404,20 @@ pub fn format_rules_text(c: &RepoContract) -> String {
             "Triage workflows:     {}",
             c.sources.triage_workflows.join(", ")
         ));
+    }
+    if !c.sources.cla_workflows.is_empty() {
+        lines.push(format!(
+            "CLA/DCO workflows:    {}",
+            c.sources.cla_workflows.join(", ")
+        ));
+    }
+    if !c.rule_overrides.is_empty() {
+        let pairs: Vec<String> = c
+            .rule_overrides
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str()))
+            .collect();
+        lines.push(format!("Rule overrides:       {}", pairs.join(", ")));
     }
 
     lines.push(String::new());
@@ -447,6 +472,9 @@ pub fn format_preflight_table(report: &PreflightReport) -> String {
         "=== {} PREFLIGHT ===",
         APP_NAME.to_ascii_uppercase()
     )];
+    if let Some(ref pr) = report.target_pr {
+        lines.push(format!("PR: {pr}"));
+    }
     if let Some(ref base) = report.base_ref {
         lines.push(format!(
             "Base: {base} | Contract: {}",
@@ -516,6 +544,24 @@ pub fn format_preflight_sarif(report: &PreflightReport) -> Result<String, AppErr
     let mut rules = Vec::new();
     let mut results = Vec::new();
 
+    let fallback_uri = report
+        .primary_file
+        .as_deref()
+        .and_then(normalize_sarif_uri)
+        .or_else(|| {
+            if report
+                .contract_source
+                .ends_with(".github/contributoor.toml")
+            {
+                Some(".github/contributoor.toml".to_string())
+            } else if report.contract_source.ends_with(".contributoor.toml") {
+                Some(".contributoor.toml".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "README.md".to_string());
+
     for f in &report.findings {
         if f.severity == Severity::Pass {
             continue;
@@ -537,10 +583,21 @@ pub fn format_preflight_sarif(report: &PreflightReport) -> Result<String, AppErr
         } else {
             format!("{} ({})", f.message, f.details.join("; "))
         };
+        let uri = report
+            .check_locations
+            .get(&f.check)
+            .and_then(|raw| normalize_sarif_uri(raw))
+            .unwrap_or_else(|| fallback_uri.clone());
         results.push(json!({
             "ruleId": f.check,
             "level": level,
             "message": { "text": full_text },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": uri },
+                    "region": { "startLine": 1 }
+                }
+            }],
         }));
     }
 
@@ -559,6 +616,71 @@ pub fn format_preflight_sarif(report: &PreflightReport) -> Result<String, AppErr
         }]
     });
     to_pretty_json(&sarif)
+}
+
+fn normalize_sarif_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "<unprintable-path>" {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let mut s = norm.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s = s.trim_start_matches('/');
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Reject Windows drive prefixes (`C:...`) and relative traversal segments.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        // RFC 3986 path-noscheme segment-nz-nc allowlist (encoding `:` as `%3A`
+        // guarantees segment 0 can never be misinterpreted as a URI scheme, and
+        // percent-encoding `[`, `]`, `"`, spaces, and UTF-8 bytes ensures valid URIs).
+        let mut encoded = String::with_capacity(seg.len());
+        for b in seg.bytes() {
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b'@'
+                )
+            {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        segs.push(encoded);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
 }
 
 pub fn format_preflight_github(report: &PreflightReport) -> String {
@@ -654,4 +776,83 @@ pub fn format_ledger_stats_json(stats: &LedgerStats) -> Result<String, AppError>
         "schema": schema_id("ledger"),
         "stats": stats,
     }))
+}
+
+pub fn format_ledger_sync_table(report: &LedgerSyncReport) -> String {
+    let mode = if report.dry_run { " (dry-run)" } else { "" };
+    let mut lines = vec![format!(
+        "Ledger sync{mode}: checked={} updated={} skipped={}",
+        report.checked, report.updated, report.skipped
+    )];
+    if !report.changes.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "{:<30} {:<8} {:<16} {:<16} STATUS",
+            "ID", "REMOTE", "PREVIOUS", "NEW"
+        ));
+        lines.push("-".repeat(88));
+        for c in &report.changes {
+            let status = if c.changed {
+                if report.dry_run {
+                    "would update"
+                } else {
+                    "updated"
+                }
+            } else {
+                "unchanged"
+            };
+            lines.push(format!(
+                "{:<30} {:<8} {:<16} {:<16} {}",
+                trunc(&c.id, 30),
+                c.remote_state,
+                c.previous_stage.as_str(),
+                c.new_stage.as_str(),
+                status,
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn format_ledger_sync_json(report: &LedgerSyncReport) -> Result<String, AppError> {
+    let val = serde_json::to_value(report)
+        .map_err(|e| AppError::Io(format!("Couldn't serialize ledger sync JSON: {e}")))?;
+    to_pretty_json(&val)
+}
+
+// --- doctor ---
+
+pub fn format_doctor_text(report: &DoctorReport) -> String {
+    let mut lines = vec![
+        format!(
+            "=== {} DOCTOR (v{}) ===",
+            APP_NAME.to_ascii_uppercase(),
+            report.version
+        ),
+        String::new(),
+    ];
+    for c in &report.checks {
+        lines.push(format!(
+            "[{:<4}] {}: {}",
+            c.status.as_tag(),
+            c.check,
+            c.message
+        ));
+        for d in &c.details {
+            lines.push(format!("       - {d}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "Result: {} (transport={})",
+        if report.ok { "OK" } else { "ISSUES FOUND" },
+        report.transport_effective
+    ));
+    lines.join("\n")
+}
+
+pub fn format_doctor_json(report: &DoctorReport) -> Result<String, AppError> {
+    let val = serde_json::to_value(report)
+        .map_err(|e| AppError::Io(format!("Couldn't serialize doctor JSON: {e}")))?;
+    to_pretty_json(&val)
 }

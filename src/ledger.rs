@@ -6,12 +6,30 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::brand::{APP_NAME, ENV_STATE_DIR, LEDGER_FILENAME};
+use crate::brand::{APP_NAME, ENV_STATE_DIR, LEDGER_FILENAME, schema_id};
 use crate::cache::atomic_write_file;
 use crate::error::AppError;
-use crate::target::parse_target_spec;
+use crate::github::{GitHubClient, GitHubTransport};
+use crate::health::HealthWarning;
+use crate::parallel::map_bounded;
+use crate::sanitize::sanitize_inline;
+use crate::target::{parse_target_spec, validate_owner_repo};
 use crate::time::{format_unix_rfc3339, now_unix_secs};
+
+const PR_STATE_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      state
+      isDraft
+      url
+    }
+  }
+}
+"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -241,5 +259,177 @@ pub fn compute_stats(items: &[LedgerEntry]) -> LedgerStats {
     LedgerStats {
         total: items.len(),
         by_stage,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerSyncChange {
+    pub id: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub pr_url: String,
+    pub remote_state: String,
+    pub previous_stage: Stage,
+    pub new_stage: Stage,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerSyncReport {
+    pub schema: String,
+    pub dry_run: bool,
+    pub checked: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub changes: Vec<LedgerSyncChange>,
+    pub warnings: Vec<HealthWarning>,
+}
+
+/// Parses a GitHub pull request URL strictly (`https://github.com/owner/repo/pull/N`).
+pub fn parse_github_pr_url(raw: &str) -> Option<(String, String, u64)> {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let without_frag = without_scheme.split('#').next().unwrap_or(without_scheme);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let mut segs = without_query.trim_end_matches('/').split('/');
+    let host = segs.next()?.to_ascii_lowercase();
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let owner = segs.next()?;
+    let raw_repo = segs.next()?;
+    let name = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    validate_owner_repo(owner, name).ok()?;
+    if segs.next()? != "pull" {
+        return None;
+    }
+    let num: u64 = segs.next()?.parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    Some((owner.to_string(), name.to_string(), num))
+}
+
+/// Strictly read-only sync of tracked ledger entries with GitHub PR URLs.
+pub fn sync_ledger(
+    path: &Path,
+    client: &GitHubClient,
+    dry_run: bool,
+    include_terminal: bool,
+    max_workers: usize,
+) -> Result<LedgerSyncReport, AppError> {
+    let mut items = load_ledger(path)?;
+
+    let mut targets: Vec<(usize, String, String, u64)> = Vec::new();
+    let mut skipped = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_terminal = matches!(item.stage, Stage::Merged | Stage::Closed | Stage::Dropped);
+        if is_terminal && !include_terminal {
+            skipped += 1;
+            continue;
+        }
+        let Some((owner, name, pr_num)) = parse_github_pr_url(&item.pr_url) else {
+            skipped += 1;
+            continue;
+        };
+        targets.push((idx, owner, name, pr_num));
+    }
+
+    let results = map_bounded(&targets, max_workers, |(_, owner, name, pr_num)| {
+        fetch_pr_state(client, owner, name, *pr_num)
+    });
+
+    let now = format_unix_rfc3339(now_unix_secs());
+    let mut changes = Vec::new();
+    let mut warnings = Vec::new();
+    let mut updated = 0usize;
+
+    for ((idx, owner, name, pr_num), res) in targets.into_iter().zip(results) {
+        let item = &mut items[idx];
+        match res {
+            Ok(remote_state) => {
+                let prev = item.stage;
+                let next = map_pr_state_to_stage(prev, &remote_state);
+                let changed = next != prev;
+                if changed {
+                    updated += 1;
+                    if !dry_run {
+                        item.stage = next;
+                        item.updated_at = now.clone();
+                    }
+                }
+                changes.push(LedgerSyncChange {
+                    id: item.id.clone(),
+                    repo: format!("{owner}/{name}"),
+                    pr_number: pr_num,
+                    pr_url: item.pr_url.clone(),
+                    remote_state,
+                    previous_stage: prev,
+                    new_stage: next,
+                    changed,
+                });
+            }
+            Err(e) => warnings.push(HealthWarning {
+                repo: format!("{owner}/{name}#{pr_num}"),
+                error: sanitize_inline(&e.to_string()).text,
+            }),
+        }
+    }
+
+    if updated > 0 && !dry_run {
+        save_ledger(path, &items)?;
+    }
+
+    Ok(LedgerSyncReport {
+        schema: schema_id("ledger"),
+        dry_run,
+        checked: changes.len(),
+        updated,
+        skipped,
+        changes,
+        warnings,
+    })
+}
+
+fn fetch_pr_state(
+    client: &GitHubClient,
+    owner: &str,
+    name: &str,
+    number: u64,
+) -> Result<String, AppError> {
+    let raw = client.graphql_query(
+        PR_STATE_QUERY,
+        &json!({ "owner": owner, "name": name, "number": number }),
+    )?;
+    let state = raw
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .and_then(|p| p.get("state"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Pull request {owner}/{name}#{number} was not found."
+            ))
+        })?;
+    Ok(sanitize_inline(state).text)
+}
+
+fn map_pr_state_to_stage(current: Stage, remote_state: &str) -> Stage {
+    match remote_state {
+        "MERGED" => Stage::Merged,
+        "CLOSED" => Stage::Closed,
+        "OPEN" => match current {
+            Stage::Scouted
+            | Stage::Reproduced
+            | Stage::InProgress
+            | Stage::PreflightPassed
+            | Stage::Closed => Stage::PrOpen,
+            other => other,
+        },
+        _ => current,
     }
 }

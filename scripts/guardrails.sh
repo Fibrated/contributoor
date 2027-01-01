@@ -21,7 +21,7 @@ fi
 
 # 2. Zero leaked local user paths in source, assets, scripts, workflows, or root docs.
 scan_targets=()
-for p in src assets .github scripts Cargo.toml README.md CONTRIBUTING.md CHANGELOG.md AGENTS.md SECURITY.md deny.toml; do
+for p in src assets schemas .github scripts Cargo.toml README.md CONTRIBUTING.md CHANGELOG.md AGENTS.md SECURITY.md deny.toml action.yml install.sh install.ps1; do
   if [[ -e "$p" ]]; then
     scan_targets+=("$p")
   fi

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 476" width="860" height="476" role="img" aria-label="contributoor CLI preflight gate demo">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .chrome { fill: #161b22; }
+      .border { fill: none; stroke: #30363d; stroke-width: 1; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 12.5px; }
+      .title { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 500; }
+      .prompt { fill: #58a6ff; font-weight: 700; }
+      .cmd { fill: #e6edf3; font-weight: 600; }
+      .muted { fill: #8b949e; }
+      .pass { fill: #3fb950; font-weight: 700; }
+      .fail { fill: #f85149; font-weight: 700; }
+      .warn { fill: #d29922; font-weight: 700; }
+      .text { fill: #c9d1d9; }
+      .detail { fill: #8b949e; }
+      .rule { stroke: #21262d; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="859" height="475" rx="10" class="bg"/>
+  <path d="M 10.5 0.5 H 849.5 A 10 10 0 0 1 859.5 10.5 V 34 H 0.5 V 10.5 A 10 10 0 0 1 10.5 0.5 Z" class="chrome"/>
+  <line x1="1" y1="34" x2="859" y2="34" class="rule"/>
+  <rect x="0.5" y="0.5" width="859" height="475" rx="10" class="border"/>
+
+  <circle cx="22" cy="17" r="5.5" fill="#ff5f56"/>
+  <circle cx="40" cy="17" r="5.5" fill="#ffbd2e"/>
+  <circle cx="58" cy="17" r="5.5" fill="#27c93f"/>
+  <text x="430" y="21" text-anchor="middle" class="title">contributoor — local PR preflight gate (read-only)</text>
+
+  <g class="mono" transform="translate(22, 60)">
+    <text y="0"><tspan class="prompt">$</tspan> <tspan class="cmd">contributoor preflight --check-commits --title "Fixed whitespace bug" --body-file PR_DRAFT.md</tspan></text>
+    <text y="22" class="muted">=== CONTRIBUTOOR PREFLIGHT ===   Base: origin/main | Contract: .github/contributoor.toml</text>
+
+    <text y="46"><tspan class="pass">[PASS]</tspan> <tspan class="text">git-branch: On topic branch `fix/empty-path`.</tspan></text>
+    <text y="66"><tspan class="pass">[PASS]</tspan> <tspan class="text">git-rebase: 1 clean non-merge commit(s) ahead of `origin/main`.</tspan></text>
+    <text y="86"><tspan class="fail">[FAIL]</tspan> <tspan class="text">git-commit-messages: Found 1 commit(s) with non-conforming subject lines.</tspan></text>
+    <text y="104" class="detail">       - 4c8e12a: wip fix (not conventional `type(scope): summary`)</text>
+    <text y="124"><tspan class="fail">[FAIL]</tspan> <tspan class="text">diff-debug-artifacts: Detected 1 stray debug statement(s) in added lines.</tspan></text>
+    <text y="142" class="detail">       - src/parser.rs: Rust dbg! macro -&gt; dbg!(input);</text>
+    <text y="162"><tspan class="pass">[PASS]</tspan> <tspan class="text">diff-secrets: No high-confidence secrets or private keys in diff.</tspan></text>
+    <text y="182"><tspan class="pass">[PASS]</tspan> <tspan class="text">diff-local-paths: No leaked local filesystem paths in diff.</tspan></text>
+    <text y="202"><tspan class="fail">[FAIL]</tspan> <tspan class="text">anti-slop-prose: Detected AI-style buzzword fluff (comprehensive, robust, seamlessly).</tspan></text>
+    <text y="224"><tspan class="fail">Result: BLOCKED</tspan> <tspan class="muted">(fix FAIL items before pushing) | PASS=8 WARN=0 FAIL=3</tspan></text>
+
+    <line x1="0" y1="242" x2="816" y2="242" class="rule"/>
+
+    <text y="266" class="muted"># After removing dbg!(), amending the commit message, and writing concise prose:</text>
+    <text y="288"><tspan class="prompt">$</tspan> <tspan class="cmd">contributoor preflight --check-commits --title "fix(parser): reject blank input" --body-file PR_DRAFT.md</tspan></text>
+    <text y="312"><tspan class="pass">[PASS]</tspan> <tspan class="text">git-branch, git-clean, git-rebase, git-commit-messages: 1 clean commit ahead of `origin/main`.</tspan></text>
+    <text y="332"><tspan class="pass">[PASS]</tspan> <tspan class="text">diff-scope (+14/-3 across 2 files), diff-debug-artifacts, diff-secrets, diff-local-paths.</tspan></text>
+    <text y="352"><tspan class="pass">[PASS]</tspan> <tspan class="text">pr-title-format, pr-placeholders, pr-linked-issue, pr-brevity (26 words), anti-slop-prose.</tspan></text>
+    <text y="376"><tspan class="pass">Result: READY</tspan> <tspan class="muted">| PASS=14 WARN=0 FAIL=0  (exit 0)</tspan></text>
+  </g>
+</svg>

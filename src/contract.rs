@@ -9,10 +9,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::brand::{CONTRACT_SCHEMA, DEFAULT_BRIEF_DIR, REPO_CONTRACT_PATHS, schema_id};
+use crate::brand::{
+    CONTRACT_SCHEMA, CONTRACT_SCHEMA_URL, DEFAULT_BRIEF_DIR, REPO_CONTRACT_PATHS, schema_id,
+};
 use crate::error::AppError;
 use crate::github::{GitHubClient, GitHubTransport};
-use crate::sanitize::{sanitize_inline, strip_invisible};
+use crate::sanitize::{sanitize_inline, strip_invisible, validate_relative_path_syntax};
 use crate::target::TargetSpec;
 
 const RULES_QUERY: &str = r#"
@@ -63,6 +65,13 @@ query($owner: String!, $name: String!) {
           login
           __typename
         }
+        commits(last: 5) {
+          nodes {
+            commit {
+              messageBody
+            }
+          }
+        }
       }
     }
   }
@@ -83,9 +92,17 @@ pub fn issue_link_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)?#\d+",
+            r"(?i)\b(fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)[ \t]+(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)?#\d+",
         )
         .expect("valid issue link regex")
+    })
+}
+
+pub fn dco_signoff_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?mi)^Signed-off-by:[ \t]+\S[^\r\n<>]*[ \t]+<[^<>\s@]+@[^<>\s@]+>[ \t]*\r?$")
+            .expect("valid DCO sign-off regex")
     })
 }
 
@@ -97,8 +114,28 @@ fn heading_re() -> &'static Regex {
     })
 }
 
+/// Per-check severity override in `.github/contributoor.toml` `[rules]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleLevel {
+    Off,
+    Warn,
+    Fail,
+}
+
+impl RuleLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+}
+
 /// Maintainer-authored `.github/contributoor.toml` file format.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractToml {
     #[serde(default)]
     pub schema: Option<String>,
@@ -106,14 +143,19 @@ pub struct ContractToml {
     pub pr: PrContractConfig,
     #[serde(default)]
     pub guardrails: GuardrailsContractConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, RuleLevel>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrContractConfig {
     pub base_branch: Option<String>,
     pub conventional_titles: Option<bool>,
     pub single_scope: Option<bool>,
     pub require_linked_issue: Option<bool>,
+    pub require_dco: Option<bool>,
+    pub check_commits: Option<bool>,
     pub max_lines: Option<usize>,
     pub max_files: Option<usize>,
     pub max_body_words: Option<usize>,
@@ -123,6 +165,7 @@ pub struct PrContractConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardrailsContractConfig {
     #[serde(default)]
     pub scripts: Vec<String>,
@@ -150,6 +193,8 @@ pub struct ContractSources {
     pub has_pr_template: bool,
     pub sampled_merged_prs: usize,
     pub triage_workflows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cla_workflows: Vec<String>,
 }
 
 /// Full synthesized repository PR contract (emitted by `rules` and saved to `.contributoor/.../contract.json`).
@@ -162,6 +207,10 @@ pub struct RepoContract {
     pub conventional_title_ratio: f64,
     pub single_scope: bool,
     pub require_linked_issue: bool,
+    #[serde(default)]
+    pub require_dco: bool,
+    #[serde(default)]
+    pub check_commits: bool,
     pub allow_changesets: bool,
     pub max_lines: usize,
     pub max_files: usize,
@@ -169,9 +218,13 @@ pub struct RepoContract {
     pub median_diff_lines: Option<u64>,
     pub median_changed_files: Option<u64>,
     pub recurring_headings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_scopes: Vec<String>,
     pub forbid_terms: Vec<String>,
     pub guardrails_scripts: Vec<String>,
     pub ignore_diff_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_overrides: BTreeMap<String, RuleLevel>,
     pub highlights: Vec<String>,
     pub sources: ContractSources,
     #[serde(default)]
@@ -187,6 +240,8 @@ impl RepoContract {
                 conventional_titles: Some(self.conventional_titles),
                 single_scope: Some(self.single_scope),
                 require_linked_issue: Some(self.require_linked_issue),
+                require_dco: Some(self.require_dco),
+                check_commits: Some(self.check_commits),
                 max_lines: Some(self.max_lines),
                 max_files: Some(self.max_files),
                 max_body_words: Some(self.max_body_words),
@@ -198,9 +253,11 @@ impl RepoContract {
                 forbid_terms: self.forbid_terms.clone(),
                 ignore_diff_paths: self.ignore_diff_paths.clone(),
             },
+            rules: self.rule_overrides.clone(),
         };
-        toml::to_string_pretty(&doc)
-            .map_err(|e| AppError::Config(format!("Couldn't serialize contract TOML: {e}")))
+        let body = toml::to_string_pretty(&doc)
+            .map_err(|e| AppError::Config(format!("Couldn't serialize contract TOML: {e}")))?;
+        Ok(format!("#:schema {CONTRACT_SCHEMA_URL}\n{body}"))
     }
 }
 
@@ -342,12 +399,15 @@ pub fn synthesize_repo_contract(
     };
 
     let explicit_toml: Option<ContractToml> = match explicit_toml_text {
-        Some(ref txt) => Some(toml::from_str(txt).map_err(|e| {
-            let clean_err = strip_invisible(&e.to_string()).text;
-            AppError::Config(format!(
-                "Invalid .github/contributoor.toml in {full_name}: {clean_err}"
-            ))
-        })?),
+        Some(ref txt) => {
+            let src_label = format!(".github/contributoor.toml in {full_name}");
+            let parsed: ContractToml = toml::from_str(txt).map_err(|e| {
+                let clean_err = strip_invisible(&e.to_string()).text;
+                AppError::Config(format!("Invalid {src_label}: {clean_err}"))
+            })?;
+            validate_contract_toml(&parsed, &src_label)?;
+            Some(parsed)
+        }
         None => None,
     };
 
@@ -367,6 +427,24 @@ pub fn synthesize_repo_contract(
         .cloned()
         .collect();
     raw_triage_workflows.sort();
+
+    let mut cla_workflows: Vec<String> = wf_entries
+        .iter()
+        .filter(|w| is_cla_or_dco_workflow(w))
+        .map(|w| sanitize_inline(w).text)
+        .filter(|w| !w.is_empty())
+        .collect();
+    cla_workflows.sort();
+    cla_workflows.dedup();
+
+    // Discover monorepo workspace scopes from Cargo.toml / package.json if present in root.
+    let workspace_scopes = detect_workspace_scopes(
+        client,
+        &spec.owner,
+        &spec.name,
+        &root_entries,
+        raw_default_branch,
+    );
 
     // Sample up to 3 triage workflow bodies for rule signals (conventional titles, single-scope, linked issue).
     let mut workflow_texts = Vec::new();
@@ -418,6 +496,8 @@ pub fn synthesize_repo_contract(
     let mut scoped_count = 0usize;
     let mut single_scope_hits = 0usize;
     let mut linked_issue_hits = 0usize;
+    let mut sampled_commits = 0usize;
+    let mut dco_commit_hits = 0usize;
     let mut diff_lines: Vec<u64> = Vec::new();
     let mut changed_files: Vec<u64> = Vec::new();
     let mut base_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -456,6 +536,24 @@ pub fn synthesize_repo_contract(
         }
         if issue_link_re().is_match(body) {
             linked_issue_hits += 1;
+        }
+        if let Some(commit_nodes) = pr
+            .get("commits")
+            .and_then(|c| c.get("nodes"))
+            .and_then(Value::as_array)
+        {
+            for cn in commit_nodes {
+                if let Some(c_body) = cn
+                    .get("commit")
+                    .and_then(|c| c.get("messageBody"))
+                    .and_then(Value::as_str)
+                {
+                    sampled_commits += 1;
+                    if dco_signoff_re().is_match(c_body) {
+                        dco_commit_hits += 1;
+                    }
+                }
+            }
         }
 
         samples.push(MergedPrSample {
@@ -517,6 +615,18 @@ pub fn synthesize_repo_contract(
         || docs_lower.contains("linked-issue")
         || linked_issue_ratio >= 0.7;
 
+    let dco_commit_ratio = if sampled_commits > 0 {
+        dco_commit_hits as f64 / sampled_commits as f64
+    } else {
+        0.0
+    };
+    let has_dco_workflow = cla_workflows.iter().any(|w| workflow_has_token(w, "dco"));
+    let require_dco = docs_lower.contains("signed-off-by")
+        || docs_lower.contains("developer certificate of origin")
+        || docs_lower.contains("git commit -s")
+        || has_dco_workflow
+        || (sampled_commits >= 3 && dco_commit_ratio >= 0.7);
+
     let has_changeset_dir = root_lower.contains(".changeset");
     let docs_forbid_changesets = docs_lower.contains("do not add `.changeset`")
         || docs_lower.contains("don't add `.changeset`")
@@ -536,7 +646,10 @@ pub fn synthesize_repo_contract(
     let mut highlights = extract_doc_highlights(
         &docs_lower,
         &triage_workflows,
+        &cla_workflows,
         &guardrails_scripts,
+        require_dco,
+        &workspace_scopes,
         contributing.is_some(),
         agents_md.is_some(),
         pr_template.is_some(),
@@ -550,6 +663,8 @@ pub fn synthesize_repo_contract(
         conventional_title_ratio: (conv_ratio * 100.0).round() / 100.0,
         single_scope,
         require_linked_issue,
+        require_dco,
+        check_commits: false,
         allow_changesets,
         max_lines: 350,
         max_files: 10,
@@ -557,9 +672,11 @@ pub fn synthesize_repo_contract(
         median_diff_lines,
         median_changed_files,
         recurring_headings,
+        workspace_scopes,
         forbid_terms: Vec::new(),
         guardrails_scripts,
         ignore_diff_paths: Vec::new(),
+        rule_overrides: BTreeMap::new(),
         highlights: Vec::new(),
         sources: ContractSources {
             has_contributoor_toml: explicit_toml.is_some(),
@@ -568,6 +685,7 @@ pub fn synthesize_repo_contract(
             has_pr_template: pr_template.is_some(),
             sampled_merged_prs: sample_count,
             triage_workflows,
+            cla_workflows,
         },
         recent_merged_prs: samples,
     };
@@ -604,6 +722,12 @@ pub fn apply_contract_toml(contract: &mut RepoContract, cfg: &ContractToml) {
     }
     if let Some(v) = cfg.pr.require_linked_issue {
         contract.require_linked_issue = v;
+    }
+    if let Some(v) = cfg.pr.require_dco {
+        contract.require_dco = v;
+    }
+    if let Some(v) = cfg.pr.check_commits {
+        contract.check_commits = v;
     }
     if let Some(v) = cfg.pr.max_lines {
         contract.max_lines = v;
@@ -653,6 +777,9 @@ pub fn apply_contract_toml(contract: &mut RepoContract, cfg: &ContractToml) {
             .filter(|p| !p.is_empty())
             .collect();
     }
+    if !cfg.rules.is_empty() {
+        contract.rule_overrides = cfg.rules.clone();
+    }
 }
 
 /// Resolved contract loaded locally by `preflight` from `.github/contributoor.toml`,
@@ -664,6 +791,8 @@ pub struct LoadedLocalContract {
     pub conventional_titles: bool,
     pub single_scope: bool,
     pub require_linked_issue: Option<bool>,
+    pub require_dco: bool,
+    pub check_commits: bool,
     pub allow_changesets: bool,
     pub max_lines: usize,
     pub max_files: usize,
@@ -671,6 +800,7 @@ pub struct LoadedLocalContract {
     pub forbid_terms: Vec<String>,
     pub guardrails_scripts: Vec<String>,
     pub ignore_diff_paths: Vec<String>,
+    pub rule_overrides: BTreeMap<String, RuleLevel>,
 }
 
 impl Default for LoadedLocalContract {
@@ -681,6 +811,8 @@ impl Default for LoadedLocalContract {
             conventional_titles: true,
             single_scope: false,
             require_linked_issue: None,
+            require_dco: false,
+            check_commits: false,
             allow_changesets: false,
             max_lines: 350,
             max_files: 10,
@@ -688,6 +820,7 @@ impl Default for LoadedLocalContract {
             forbid_terms: Vec::new(),
             guardrails_scripts: Vec::new(),
             ignore_diff_paths: Vec::new(),
+            rule_overrides: BTreeMap::new(),
         }
     }
 }
@@ -756,37 +889,79 @@ fn load_contract_file(path: &Path) -> Result<LoadedLocalContract, AppError> {
                 path.display()
             ))
         })?;
+        let src_str = path.display().to_string();
+        for (field, val) in [
+            ("max_lines", parsed.max_lines),
+            ("max_files", parsed.max_files),
+            ("max_body_words", parsed.max_body_words),
+        ] {
+            if val == 0 {
+                return Err(AppError::Config(format!(
+                    "Invalid {field} = 0 in '{src_str}'; threshold must be >= 1."
+                )));
+            }
+        }
+        validate_rule_overrides(&parsed.rule_overrides, &src_str)?;
+        validate_guardrails_scripts(&parsed.guardrails_scripts, &src_str)?;
+        let clean_base = sanitize_inline(&parsed.base_branch).text;
         return Ok(LoadedLocalContract {
-            source: path.display().to_string(),
-            base_branch: Some(parsed.base_branch),
+            source: src_str,
+            base_branch: (!clean_base.is_empty()).then_some(clean_base),
             conventional_titles: parsed.conventional_titles,
             single_scope: parsed.single_scope,
             require_linked_issue: Some(parsed.require_linked_issue),
+            require_dco: parsed.require_dco,
+            check_commits: parsed.check_commits,
             allow_changesets: parsed.allow_changesets,
             max_lines: parsed.max_lines,
             max_files: parsed.max_files,
             max_body_words: parsed.max_body_words,
-            forbid_terms: parsed.forbid_terms,
-            guardrails_scripts: parsed.guardrails_scripts,
-            ignore_diff_paths: parsed.ignore_diff_paths,
+            forbid_terms: parsed
+                .forbid_terms
+                .into_iter()
+                .map(|t| sanitize_inline(&t).text)
+                .filter(|t| !t.is_empty())
+                .collect(),
+            guardrails_scripts: parsed
+                .guardrails_scripts
+                .into_iter()
+                .map(|s| sanitize_inline(&s).text)
+                .filter(|s| !s.is_empty())
+                .collect(),
+            ignore_diff_paths: parsed
+                .ignore_diff_paths
+                .into_iter()
+                .map(|p| sanitize_inline(&p).text)
+                .filter(|p| !p.is_empty())
+                .collect(),
+            rule_overrides: parsed.rule_overrides,
         });
     }
 
-    let parsed: ContractToml = toml::from_str(&raw).map_err(|e| {
+    load_contract_from_toml_str(&path.display().to_string(), &raw)
+}
+
+pub fn load_contract_from_toml_str(
+    source: &str,
+    raw: &str,
+) -> Result<LoadedLocalContract, AppError> {
+    let parsed: ContractToml = toml::from_str(raw).map_err(|e| {
+        let clean_err = strip_invisible(&e.to_string()).text;
         AppError::Config(format!(
-            "Couldn't parse TOML contract '{}': {e}",
-            path.display()
+            "Couldn't parse TOML contract '{source}': {clean_err}"
         ))
     })?;
+    validate_contract_toml(&parsed, source)?;
 
     let mut out = LoadedLocalContract {
-        source: path.display().to_string(),
+        source: source.to_string(),
         ..LoadedLocalContract::default()
     };
-    if let Some(b) = parsed.pr.base_branch
-        && !b.trim().is_empty()
-    {
-        out.base_branch = Some(b.trim().to_string());
+    if let Some(b) = parsed.pr.base_branch {
+        let clean = sanitize_inline(&b).text;
+        if !clean.is_empty() {
+            out.base_branch = Some(clean);
+        }
     }
     if let Some(v) = parsed.pr.conventional_titles {
         out.conventional_titles = v;
@@ -796,6 +971,12 @@ fn load_contract_file(path: &Path) -> Result<LoadedLocalContract, AppError> {
     }
     if let Some(v) = parsed.pr.require_linked_issue {
         out.require_linked_issue = Some(v);
+    }
+    if let Some(v) = parsed.pr.require_dco {
+        out.require_dco = v;
+    }
+    if let Some(v) = parsed.pr.check_commits {
+        out.check_commits = v;
     }
     if let Some(v) = parsed.pr.allow_changesets {
         out.allow_changesets = v;
@@ -809,17 +990,102 @@ fn load_contract_file(path: &Path) -> Result<LoadedLocalContract, AppError> {
     if let Some(v) = parsed.pr.max_body_words {
         out.max_body_words = v;
     }
-    out.forbid_terms = parsed.guardrails.forbid_terms;
-    out.guardrails_scripts = parsed.guardrails.scripts;
-    out.ignore_diff_paths = parsed.guardrails.ignore_diff_paths;
+    out.forbid_terms = parsed
+        .guardrails
+        .forbid_terms
+        .into_iter()
+        .map(|t| sanitize_inline(&t).text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    out.guardrails_scripts = parsed
+        .guardrails
+        .scripts
+        .into_iter()
+        .map(|s| sanitize_inline(&s).text)
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.ignore_diff_paths = parsed
+        .guardrails
+        .ignore_diff_paths
+        .into_iter()
+        .map(|p| sanitize_inline(&p).text)
+        .filter(|p| !p.is_empty())
+        .collect();
+    out.rule_overrides = parsed.rules;
     Ok(out)
+}
+
+fn validate_contract_toml(parsed: &ContractToml, source: &str) -> Result<(), AppError> {
+    if let Some(ref s) = parsed.schema
+        && s != CONTRACT_SCHEMA
+    {
+        let safe = sanitize_inline(s).text;
+        return Err(AppError::Config(format!(
+            "Unsupported contract schema '{safe}' in '{source}'; expected '{CONTRACT_SCHEMA}'."
+        )));
+    }
+    if let Some(ref b) = parsed.pr.base_branch
+        && sanitize_inline(b).text.is_empty()
+    {
+        return Err(AppError::Config(format!(
+            "Invalid empty pr.base_branch in '{source}'."
+        )));
+    }
+    for (field, val) in [
+        ("pr.max_lines", parsed.pr.max_lines),
+        ("pr.max_files", parsed.pr.max_files),
+        ("pr.max_body_words", parsed.pr.max_body_words),
+    ] {
+        if val == Some(0) {
+            return Err(AppError::Config(format!(
+                "Invalid {field} = 0 in '{source}'; threshold must be >= 1."
+            )));
+        }
+    }
+    validate_guardrails_scripts(&parsed.guardrails.scripts, source)?;
+    validate_rule_overrides(&parsed.rules, source)
+}
+
+fn validate_guardrails_scripts(scripts: &[String], source: &str) -> Result<(), AppError> {
+    for raw in scripts {
+        validate_relative_path_syntax(raw)?;
+        let clean = sanitize_inline(raw).text;
+        if clean.is_empty() {
+            return Err(AppError::Config(format!(
+                "Invalid empty guardrails.scripts entry in '{source}'."
+            )));
+        }
+        validate_relative_path_syntax(&clean)?;
+    }
+    Ok(())
+}
+
+fn validate_rule_overrides(
+    rules: &BTreeMap<String, RuleLevel>,
+    source: &str,
+) -> Result<(), AppError> {
+    for key in rules.keys() {
+        let valid = !key.is_empty()
+            && key.len() <= 64
+            && key.as_bytes()[0].is_ascii_alphanumeric()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            let safe_key = sanitize_inline(key).text;
+            return Err(AppError::Config(format!(
+                "Invalid rule override name '{safe_key}' in '{source}'; expected lowercase check ID like 'diff-lockfile-churn'."
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn is_single_scope(scope: &str) -> bool {
     let trimmed = scope.trim();
     !trimmed.is_empty()
         && !trimmed.contains(',')
-        && !trimmed.contains(' ')
+        && !trimmed.chars().any(char::is_whitespace)
         && !trimmed.contains('/')
         && !trimmed.contains('+')
         && !trimmed.contains('&')
@@ -867,10 +1133,14 @@ pub fn detect_pr_headings(bodies: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_doc_highlights(
     docs_lower: &str,
     triage_workflows: &[String],
+    cla_workflows: &[String],
     guardrails_scripts: &[String],
+    require_dco: bool,
+    workspace_scopes: &[String],
     has_contributing: bool,
     has_agents_md: bool,
     has_pr_template: bool,
@@ -887,6 +1157,31 @@ fn extract_doc_highlights(
         || docs_lower.contains("linked issue")
     {
         highlights.push("Linked closing issue reference (`Fixes #<number>`) mentioned.".into());
+    }
+    if require_dco {
+        highlights.push("DCO sign-off (`Signed-off-by:` via `git commit -s`) detected.".into());
+    }
+    if !cla_workflows.is_empty() {
+        highlights.push(format!(
+            "CLA/DCO automation workflow(s): {}.",
+            cla_workflows.join(", ")
+        ));
+    }
+    if !workspace_scopes.is_empty() {
+        let preview: Vec<&str> = workspace_scopes
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        highlights.push(format!(
+            "Workspace package scopes detected: {}{}.",
+            preview.join(", "),
+            if workspace_scopes.len() > 6 {
+                ", ..."
+            } else {
+                ""
+            }
+        ));
     }
     if docs_lower.contains("ai-generated")
         || docs_lower.contains("ai slop")
@@ -938,6 +1233,114 @@ fn extract_doc_highlights(
         }
     }
     highlights
+}
+
+fn workflow_has_token(name: &str, token: &str) -> bool {
+    let stem = name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    stem.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn is_cla_or_dco_workflow(name: &str) -> bool {
+    workflow_has_token(name, "cla")
+        || workflow_has_token(name, "easycla")
+        || workflow_has_token(name, "dco")
+}
+
+fn detect_workspace_scopes(
+    client: &GitHubClient,
+    owner: &str,
+    repo: &str,
+    root_entries: &[String],
+    git_ref: &str,
+) -> Vec<String> {
+    let mut raw_patterns: Vec<String> = Vec::new();
+
+    if let Ok(Some(cargo_toml)) =
+        fetch_exact_case(client, owner, repo, "", root_entries, "cargo.toml", git_ref)
+        && let Ok(val) = toml::from_str::<toml::Value>(&cargo_toml)
+        && let Some(members) = val
+            .get("workspace")
+            .and_then(|w| w.get("members"))
+            .and_then(toml::Value::as_array)
+    {
+        for item in members {
+            if let Some(s) = item.as_str() {
+                raw_patterns.push(s.to_string());
+            }
+        }
+    }
+
+    if let Ok(Some(pkg_json)) = fetch_exact_case(
+        client,
+        owner,
+        repo,
+        "",
+        root_entries,
+        "package.json",
+        git_ref,
+    ) && let Ok(val) = serde_json::from_str::<Value>(&pkg_json)
+    {
+        let arr = val.get("workspaces").and_then(|w| {
+            w.as_array()
+                .or_else(|| w.get("packages").and_then(Value::as_array))
+        });
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    raw_patterns.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let mut scopes = BTreeSet::new();
+    let mut glob_lookups = 0usize;
+    for raw in raw_patterns {
+        let mut pat = raw.trim();
+        while let Some(rest) = pat.strip_prefix("./") {
+            pat = rest;
+        }
+        let pat = pat.trim_matches('/');
+        if pat.is_empty()
+            || pat.starts_with('!')
+            || pat == "."
+            || pat.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            continue;
+        }
+        if let Some(dir_prefix) = pat.strip_suffix("/*")
+            && !dir_prefix.contains('*')
+            && !dir_prefix.is_empty()
+            && glob_lookups < 2
+        {
+            glob_lookups += 1;
+            if let Ok(names) = client.list_subdir_names(owner, repo, dir_prefix, Some(git_ref)) {
+                for n in names {
+                    let clean = sanitize_inline(&n).text;
+                    if !clean.is_empty() && !clean.starts_with('.') {
+                        scopes.insert(clean);
+                    }
+                }
+            }
+            continue;
+        }
+        if pat.contains('*') {
+            continue;
+        }
+        if let Some(leaf) = pat.rsplit('/').next() {
+            let clean = sanitize_inline(leaf).text;
+            if !clean.is_empty() && !clean.starts_with('.') {
+                scopes.insert(clean);
+            }
+        }
+    }
+
+    scopes.into_iter().take(24).collect()
 }
 
 fn tree_entry_names(tree: Option<&Value>) -> Vec<String> {

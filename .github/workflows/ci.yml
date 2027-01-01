@@ -10,6 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  deny:
+    name: Supply-chain and license check (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   check:
     name: Build, test, and guardrails (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -45,9 +54,12 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File scripts/guardrails.ps1
 
-      - name: Verify crate package list
+      - name: Verify schema, installer syntax, and crate package list
         if: runner.os == 'Linux'
-        run: cargo package --locked --allow-dirty --list >/dev/null
+        run: |
+          python3 -m json.tool schemas/contributoor.contract.schema.json >/dev/null
+          bash -n install.sh
+          cargo package --locked --allow-dirty --list >/dev/null
 
       - name: Build release binary and run smoke checks
         shell: bash
@@ -60,6 +72,8 @@ jobs:
           "$BIN" --version
           "$BIN" --help >/dev/null
           "$BIN" targets --preset rust --format json >/dev/null
+          "$BIN" doctor --offline --format json >/dev/null
+          "$BIN" completions bash >/dev/null
           "$BIN" skill print >/dev/null
 
       - name: Dogfood preflight on pull request
@@ -70,10 +84,17 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_REF: origin/${{ github.base_ref }}
         run: |
+          BASE_CONTRACT="$(mktemp)"
+          trap 'rm -f "$BASE_CONTRACT"' EXIT
+          if ! git show "${BASE_REF}:.github/contributoor.toml" > "$BASE_CONTRACT" 2>/dev/null; then
+            : > "$BASE_CONTRACT"
+          fi
           git checkout --detach "$PR_HEAD_SHA"
           printf '%s' "$PR_BODY" | target/release/contributoor preflight \
             --base "$BASE_REF" \
+            --contract "$BASE_CONTRACT" \
             --allow-detached \
+            --check-commits \
             --title="$PR_TITLE" \
             --body-file - \
             --format github

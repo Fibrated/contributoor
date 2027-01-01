@@ -31,14 +31,14 @@ try {
     }
 
     # 2. Verify zero leaked personal local paths in tracked source/docs/workflows/scripts.
-    $scanDirs = @("src", "assets", ".github", "scripts")
+    $scanDirs = @("src", "assets", "schemas", ".github", "scripts")
     $scanFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
     foreach ($d in $scanDirs) {
         if (Test-Path $d) {
             Get-ChildItem -Path $d -Recurse -File | ForEach-Object { $scanFiles.Add($_) }
         }
     }
-    foreach ($top in @("Cargo.toml", "README.md", "CONTRIBUTING.md", "CHANGELOG.md", "AGENTS.md", "SECURITY.md", "deny.toml")) {
+    foreach ($top in @("Cargo.toml", "README.md", "CONTRIBUTING.md", "CHANGELOG.md", "AGENTS.md", "SECURITY.md", "deny.toml", "action.yml", "install.sh", "install.ps1")) {
         if (Test-Path $top) {
             $scanFiles.Add((Get-Item $top))
         }

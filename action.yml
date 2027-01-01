@@ -1,0 +1,282 @@
+name: "contributoor preflight"
+description: "Strictly read-only deterministic PR preflight gate: diff hygiene, secret and local-path leak checks, and anti-slop prose rules."
+author: "Fibrated"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  version:
+    description: "Release tag to download (for example, v0.2.0) or 'latest'."
+    required: false
+    default: "latest"
+  base:
+    description: "Base git ref to diff against (defaults to origin/<github.base_ref> on pull requests)."
+    required: false
+    default: ""
+  title:
+    description: "PR title to validate (defaults to the pull request title)."
+    required: false
+    default: ""
+  body:
+    description: "PR description to validate (defaults to the pull request body)."
+    required: false
+    default: ""
+  format:
+    description: "Output format: github, sarif, table, markdown, or json."
+    required: false
+    default: "github"
+  strict:
+    description: "Treat WARN findings as failure (exit code 1)."
+    required: false
+    default: "false"
+  check-commits:
+    description: "Check every commit subject against the repository title convention."
+    required: false
+    default: "false"
+  require-dco:
+    description: "Require a Signed-off-by DCO trailer on every commit."
+    required: false
+    default: "false"
+  skip-bots:
+    description: "Skip preflight on pull requests opened by [bot] accounts."
+    required: false
+    default: "true"
+  run-guardrails:
+    description: "Explicitly opt in to running the repository's configured guardrail script."
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Optional file path to also write SARIF 2.1.0 output for GitHub Code Scanning."
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: "Preflight status: READY, BLOCKED, or SKIPPED."
+    value: ${{ steps.run.outputs.status }}
+  sarif-file:
+    description: "Path to the generated SARIF file, if sarif-file was requested."
+    value: ${{ steps.run.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: run
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_TITLE: ${{ inputs.title }}
+        INPUT_BODY: ${{ inputs.body }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_CHECK_COMMITS: ${{ inputs.check-commits }}
+        INPUT_REQUIRE_DCO: ${{ inputs.require-dco }}
+        INPUT_SKIP_BOTS: ${{ inputs.skip-bots }}
+        INPUT_RUN_GUARDRAILS: ${{ inputs.run-guardrails }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_BASE_REF: ${{ github.base_ref }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_BODY: ${{ github.event.pull_request.body }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        IS_PR_EVENT="false"
+        if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "pull_request_target" ]]; then
+          IS_PR_EVENT="true"
+        fi
+
+        # 1. Optionally skip bot PRs (e.g. Dependabot/Renovate changelogs).
+        if [[ "${INPUT_SKIP_BOTS}" == "true" && "${IS_PR_EVENT}" == "true" && "${PR_AUTHOR}" == *"[bot]" ]]; then
+          echo "::notice title=contributoor::Skipping preflight on bot pull request (${PR_AUTHOR})."
+          echo "status=SKIPPED" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Refuse executing untrusted repository scripts inside privileged pull_request_target runs.
+        if [[ "${EVENT_NAME}" == "pull_request_target" && "${INPUT_RUN_GUARDRAILS}" == "true" ]]; then
+          echo "::error title=contributoor::Refusing run-guardrails on pull_request_target; use pull_request for opt-in script execution."
+          exit 2
+        fi
+
+        # 2. Validate inputs strictly before network or CLI execution.
+        case "${INPUT_FORMAT}" in
+          github|sarif|table|markdown|json) ;;
+          *)
+            echo "::error title=contributoor::Invalid format '${INPUT_FORMAT}'; expected github, sarif, table, markdown, or json."
+            exit 2
+            ;;
+        esac
+
+        if [[ "${INPUT_VERSION}" != "latest" ]] && [[ ! "${INPUT_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+          echo "::error title=contributoor::Invalid version '${INPUT_VERSION}'; expected 'latest' or a tag like 'v0.2.0'."
+          exit 2
+        fi
+
+        # 3. Resolve version tag without consuming GitHub API quota.
+        REPO_URL="https://github.com/Fibrated/contributoor"
+        VERSION="${INPUT_VERSION}"
+        if [[ "${VERSION}" == "latest" ]]; then
+          FINAL_URL="$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "${REPO_URL}/releases/latest")"
+          VERSION="${FINAL_URL##*/}"
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "::error title=contributoor::Could not resolve latest release tag from ${FINAL_URL}."
+            exit 2
+          fi
+        fi
+
+        # 4. Select platform archive.
+        case "${RUNNER_OS_NAME}:${RUNNER_ARCH_NAME}" in
+          Linux:X64)   TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz"; BIN_NAME="contributoor" ;;
+          Linux:ARM64) TARGET="aarch64-unknown-linux-gnu"; EXT="tar.gz"; BIN_NAME="contributoor" ;;
+          macOS:X64)   TARGET="x86_64-apple-darwin"; EXT="tar.gz"; BIN_NAME="contributoor" ;;
+          macOS:ARM64) TARGET="aarch64-apple-darwin"; EXT="tar.gz"; BIN_NAME="contributoor" ;;
+          Windows:X64) TARGET="x86_64-pc-windows-msvc"; EXT="zip"; BIN_NAME="contributoor.exe" ;;
+          Windows:ARM64) TARGET="aarch64-pc-windows-msvc"; EXT="zip"; BIN_NAME="contributoor.exe" ;;
+          *)
+            echo "::error title=contributoor::Unsupported runner platform ${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}."
+            exit 2
+            ;;
+        esac
+
+        ASSET="contributoor-${VERSION}-${TARGET}.${EXT}"
+        BASE_DL="${REPO_URL}/releases/download/${VERSION}"
+
+        TMPDIR="$(mktemp -d)"
+        trap 'rm -rf "${TMPDIR}"' EXIT
+
+        curl --proto '=https' --tlsv1.2 -fsSL "${BASE_DL}/${ASSET}" -o "${TMPDIR}/${ASSET}"
+        curl --proto '=https' --tlsv1.2 -fsSL "${BASE_DL}/SHA256SUMS" -o "${TMPDIR}/SHA256SUMS"
+
+        # 5. Verify SHA-256 against release SHA256SUMS (fail closed on mismatch).
+        EXPECTED="$(awk -v f="${ASSET}" '$2 == f || $2 == "*" f { print tolower($1); exit }' "${TMPDIR}/SHA256SUMS")"
+        if [[ -z "${EXPECTED}" ]]; then
+          echo "::error title=contributoor::SHA256SUMS does not contain an entry for ${ASSET}."
+          exit 2
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${TMPDIR}/${ASSET}" | awk '{ print tolower($1) }')"
+        elif command -v shasum >/dev/null 2>&1; then
+          ACTUAL="$(shasum -a 256 "${TMPDIR}/${ASSET}" | awk '{ print tolower($1) }')"
+        else
+          echo "::error title=contributoor::Neither sha256sum nor shasum is available to verify ${ASSET}."
+          exit 2
+        fi
+        if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+          echo "::error title=contributoor::Checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})."
+          exit 2
+        fi
+
+        # 6. Extract verified binary.
+        if [[ "${EXT}" == "tar.gz" ]]; then
+          tar -xzf "${TMPDIR}/${ASSET}" -C "${TMPDIR}"
+        else
+          unzip -q "${TMPDIR}/${ASSET}" -d "${TMPDIR}"
+        fi
+        BIN="${TMPDIR}/contributoor-${VERSION}-${TARGET}/${BIN_NAME}"
+        if [[ ! -f "${BIN}" ]]; then
+          echo "::error title=contributoor::Expected binary not found inside verified archive ${ASSET}."
+          exit 2
+        fi
+
+        # 7. On pull_request events, check out the PR head commit so GitHub's synthetic merge commit doesn't trip git-rebase.
+        if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_HEAD_SHA}" ]]; then
+          CURRENT_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+          if [[ "${CURRENT_SHA}" != "${PR_HEAD_SHA}" ]]; then
+            git checkout --detach "${PR_HEAD_SHA}"
+          fi
+        fi
+
+        # 8. Build argument array without shell eval.
+        ARGS=("preflight" "--allow-detached")
+
+        EFFECTIVE_BASE="${INPUT_BASE}"
+        if [[ -z "${EFFECTIVE_BASE}" && -n "${EVENT_BASE_REF}" ]]; then
+          EFFECTIVE_BASE="origin/${EVENT_BASE_REF}"
+        fi
+        if [[ -n "${EFFECTIVE_BASE}" ]]; then
+          if [[ "${EFFECTIVE_BASE}" == -* ]]; then
+            echo "::error title=contributoor::Invalid base ref '${EFFECTIVE_BASE}'; refs cannot start with '-'."
+            exit 2
+          fi
+          ARGS+=("--base=${EFFECTIVE_BASE}")
+        fi
+
+        # Isolate repo contract to the trusted base ref on PR events so an
+        # untrusted fork PR cannot disable checks or inject guardrail scripts.
+        if [[ "${IS_PR_EVENT}" == "true" && -n "${EFFECTIVE_BASE}" ]]; then
+          BASE_CONTRACT="${TMPDIR}/base-contract.toml"
+          if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "${EFFECTIVE_BASE}:.github/contributoor.toml" > "${BASE_CONTRACT}" 2>/dev/null; then
+            :
+          elif MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "${EFFECTIVE_BASE}:.contributoor.toml" > "${BASE_CONTRACT}" 2>/dev/null; then
+            :
+          else
+            : > "${BASE_CONTRACT}"
+          fi
+          ARGS+=("--contract" "${BASE_CONTRACT}")
+        fi
+
+        EFFECTIVE_TITLE="${INPUT_TITLE}"
+        if [[ -z "${EFFECTIVE_TITLE}" && "${IS_PR_EVENT}" == "true" ]]; then
+          EFFECTIVE_TITLE="${PR_TITLE}"
+        fi
+        if [[ -n "${EFFECTIVE_TITLE}" || "${IS_PR_EVENT}" == "true" ]]; then
+          ARGS+=("--title=${EFFECTIVE_TITLE}")
+        fi
+
+        USE_STDIN_BODY="false"
+        EFFECTIVE_BODY="${INPUT_BODY}"
+        if [[ -z "${EFFECTIVE_BODY}" && "${IS_PR_EVENT}" == "true" ]]; then
+          EFFECTIVE_BODY="${PR_BODY}"
+        fi
+        if [[ -n "${EFFECTIVE_BODY}" || "${IS_PR_EVENT}" == "true" ]]; then
+          ARGS+=("--body-file" "-")
+          USE_STDIN_BODY="true"
+        fi
+
+        if [[ "${INPUT_STRICT}" == "true" ]]; then
+          ARGS+=("--strict")
+        fi
+        if [[ "${INPUT_CHECK_COMMITS}" == "true" ]]; then
+          ARGS+=("--check-commits")
+        fi
+        if [[ "${INPUT_REQUIRE_DCO}" == "true" ]]; then
+          ARGS+=("--require-dco")
+        fi
+        if [[ "${INPUT_RUN_GUARDRAILS}" == "true" ]]; then
+          ARGS+=("--run-guardrails")
+        fi
+        if [[ -n "${INPUT_SARIF_FILE}" ]]; then
+          if [[ "${INPUT_SARIF_FILE}" == -* ]]; then
+            echo "::error title=contributoor::Invalid sarif-file '${INPUT_SARIF_FILE}'; path cannot start with '-'."
+            exit 2
+          fi
+          ARGS+=("--sarif-out" "${INPUT_SARIF_FILE}")
+        fi
+
+        set +e
+        if [[ "${USE_STDIN_BODY}" == "true" ]]; then
+          printf '%s' "${EFFECTIVE_BODY}" | MSYS2_ARG_CONV_EXCL='--title=;--base=' "${BIN}" "${ARGS[@]}" "--format" "${INPUT_FORMAT}"
+        else
+          MSYS2_ARG_CONV_EXCL='--title=;--base=' "${BIN}" "${ARGS[@]}" "--format" "${INPUT_FORMAT}"
+        fi
+        EXIT_CODE=$?
+        set -e
+
+        if [[ -n "${INPUT_SARIF_FILE}" && ( "${EXIT_CODE}" -eq 0 || "${EXIT_CODE}" -eq 1 ) && -s "${INPUT_SARIF_FILE}" ]]; then
+          echo "sarif-file=${INPUT_SARIF_FILE}" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [[ "${EXIT_CODE}" -eq 0 ]]; then
+          echo "status=READY" >> "$GITHUB_OUTPUT"
+        else
+          echo "status=BLOCKED" >> "$GITHUB_OUTPUT"
+        fi
+        exit "${EXIT_CODE}"

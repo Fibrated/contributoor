@@ -197,6 +197,24 @@ pub fn validate_relative_path_syntax(relative: &str) -> Result<(), AppError> {
             "Script path cannot be empty or contain null bytes.".into(),
         ));
     }
+    // Enforce OS-independent checks before `Path::components()` so Windows traversal,
+    // drive prefixes, and UNC paths are also rejected on Linux and macOS.
+    if relative.starts_with('/') || relative.starts_with('\\') {
+        return Err(AppError::Security(format!(
+            "Refused absolute or root-relative path '{relative}'; paths must be relative to the repository root."
+        )));
+    }
+    let bytes = relative.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(AppError::Security(format!(
+            "Refused drive-prefixed path '{relative}'; paths must be relative to the repository root."
+        )));
+    }
+    if relative.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(AppError::Security(format!(
+            "Refused path '{relative}'; traversal segments are blocked."
+        )));
+    }
     let rel_path = Path::new(relative);
     if rel_path.is_absolute() {
         return Err(AppError::Security(format!(

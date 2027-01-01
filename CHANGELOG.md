@@ -2,6 +2,21 @@
 
 All notable changes to `contributoor` are documented in this file.
 
+## [0.2.0] - 2027-01-01
+
+### Added
+- **Reusable GitHub Action (`action.yml`):** Drop-in `uses: Fibrated/contributoor@v0` composite action supporting Linux, macOS, and Windows runners with SHA-256 archive verification, bot-PR skipping, detached PR-head checkout, and optional SARIF file export.
+- **Verified installers (`install.sh`, `install.ps1`):** One-command HTTPS installers for Linux, macOS, and Windows that verify `SHA256SUMS` before installing.
+- **Remote read-only PR auditing (`preflight --pr <owner/repo#N | url>`):** Inspects commits, diff patches, title, and body via read-only GitHub APIs while loading `.github/contributoor.toml` exclusively from the PR's base branch and sanitizing untrusted PR metadata.
+- **Commit-level preflight checks & per-rule severity overrides:** `--check-commits`, `--require-dco`, `pr.check_commits`, `pr.require_dco`, and `[rules]` (`off` / `warn` / `fail`) in `.github/contributoor.toml` (reusing the existing single `git log -z` pass with zero extra git spawns).
+- **`contributoor doctor`:** Checks `git`, `gh` CLI auth, active read-only transport, live GitHub REST/GraphQL rate-limit budget (or `--offline`), cache/config/state paths, and current repo `.github/contributoor.toml` validity (`contributoor.doctor/1`).
+- **`contributoor ledger sync`:** Strictly read-only sync of tracked GitHub PR URLs to update local `ledger.json` stages (`OPEN`/`MERGED`/`CLOSED`) with `--dry-run` and `--all`.
+- **Smarter `scout` filtering and weighting:** `--since <days>`, repeatable `--label` and `--exclude-label`, and `--weighted` (70/30 blend with repository receptiveness score, transparently shown in `--explain`).
+- **Richer `rules` synthesis:** Detects DCO sign-off conventions, CLA/DCO workflows, and monorepo workspace scopes (`Cargo.toml` and `package.json`).
+- **JSON Schema for `.github/contributoor.toml`:** Published `schemas/contributoor.contract.schema.json` referenced via `#:schema` in `init --contract` and `rules --format toml`.
+- **Shell completions (`contributoor completions <shell>`):** Generates `bash`, `zsh`, `fish`, `powershell`, and `elvish` completions via `clap_complete`.
+- **Supply-chain hardening:** Added `cargo-deny` enforcement in CI and SLSA build provenance attestations (`actions/attest-build-provenance`) in release builds.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

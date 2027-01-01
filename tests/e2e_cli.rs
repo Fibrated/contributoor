@@ -278,7 +278,7 @@ forbid_terms = ["acme-legacy"]
         );
     }
 
-    // Verify SARIF 2.1.0 output structure
+    // Verify SARIF 2.1.0 output structure (including GitHub Code Scanning `locations`)
     let out_sarif = run_cli(
         &wt,
         &[
@@ -294,7 +294,29 @@ forbid_terms = ["acme-legacy"]
     let sarif: Value = serde_json::from_slice(&out_sarif.stdout).unwrap();
     assert_eq!(sarif["version"], "2.1.0");
     assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contributoor");
-    assert!(!sarif["runs"][0]["results"].as_array().unwrap().is_empty());
+    let sarif_results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(!sarif_results.is_empty());
+    for res in sarif_results {
+        let uri = res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .expect("every SARIF result must include artifactLocation.uri");
+        assert!(
+            !uri.is_empty() && !uri.starts_with('/') && !uri.contains(".."),
+            "invalid SARIF uri: {uri:?}"
+        );
+        assert_eq!(
+            res["locations"][0]["physicalLocation"]["region"]["startLine"],
+            1
+        );
+    }
+    let secret_sarif = sarif_results
+        .iter()
+        .find(|r| r["ruleId"] == "diff-secrets")
+        .expect("diff-secrets in SARIF");
+    assert_eq!(
+        secret_sarif["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "bad.rs"
+    );
 
     // Verify GitHub Actions annotation output
     let out_gh = run_cli(&wt, &["preflight", "--format", "github"], &[]);
@@ -1764,4 +1786,1082 @@ fn e2e_regressions_pass4_binary_glob_hyphen_body_issue_zero_and_graphql_envelope
             .iter()
             .any(|f| f["check"] == "diff-debug-artifacts" && f["severity"] == "FAIL")
     );
+}
+
+#[test]
+fn e2e_v02_commits_dco_rule_overrides_completions_and_schema() {
+    // 1. Published contract JSON Schema is valid JSON with expected top-level sections.
+    let schema_raw = fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("schemas/contributoor.contract.schema.json"),
+    )
+    .expect("read contract schema");
+    let schema_v: Value = serde_json::from_str(&schema_raw).expect("valid JSON schema");
+    assert_eq!(
+        schema_v["properties"]["schema"]["const"],
+        "contributoor.contract/1"
+    );
+    assert!(schema_v["properties"]["pr"]["properties"]["require_dco"].is_object());
+    assert!(schema_v["properties"]["pr"]["properties"]["check_commits"].is_object());
+    assert!(schema_v["properties"]["rules"].is_object());
+
+    // 2. Shell completions generate cleanly.
+    let tmp = TempDir::new("v02-local");
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = run_cli(tmp.path(), &["completions", shell], &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("contributoor"),
+            "completions {shell} output missing binary name"
+        );
+    }
+
+    // 3. Commit subjects (--check-commits), DCO (--require-dco), and [rules] overrides.
+    let repo = tmp.path().join("commits-repo");
+    fs::create_dir_all(repo.join(".github")).unwrap();
+    init_git_repo(&repo, "main");
+    git(&repo, &["checkout", "-b", "fix/commits-check"]);
+    fs::write(repo.join("lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    git(&repo, &["add", "lib.rs"]);
+    git(&repo, &["commit", "-m", "wip bad commit"]);
+
+    let out_bad = run_cli(
+        &repo,
+        &[
+            "preflight",
+            "--check-commits",
+            "--require-dco",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_bad.status.code(), Some(1));
+    let bad_v: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
+    let failed: Vec<&str> = bad_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "FAIL")
+        .filter_map(|f| f["check"].as_str())
+        .collect();
+    assert!(failed.contains(&"git-commit-messages"), "got: {failed:?}");
+    assert!(failed.contains(&"git-dco"), "got: {failed:?}");
+
+    // Amend commit with conventional subject + DCO sign-off -> PASS both!
+    git(
+        &repo,
+        &[
+            "commit",
+            "--amend",
+            "-s",
+            "-m",
+            "fix(core): return true cleanly",
+        ],
+    );
+    let out_ok = run_cli(
+        &repo,
+        &[
+            "preflight",
+            "--check-commits",
+            "--require-dco",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "expected PASS after amend -s: {}",
+        String::from_utf8_lossy(&out_ok.stdout)
+    );
+    let ok_v: Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+    assert!(
+        ok_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "git-commit-messages" && f["severity"] == "PASS")
+    );
+    assert!(
+        ok_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "git-dco" && f["severity"] == "PASS")
+    );
+
+    // 4. [rules] overrides: off suppresses finding, fail upgrades WARN -> FAIL (keeps PASS as PASS),
+    //    warn downgrades FAIL -> WARN.
+    fs::write(
+        repo.join(".github/contributoor.toml"),
+        r#"schema = "contributoor.contract/1"
+[pr]
+check_commits = true
+require_dco = true
+
+[rules]
+diff-lockfile-churn = "off"
+git-clean = "fail"
+diff-debug-artifacts = "warn"
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("Cargo.lock"), "lock\n").unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn ok() { dbg!(1); }\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["commit", "-s", "-m", "chore(repo): add contract overrides"],
+    );
+
+    // Clean tree + dbg! downgraded to WARN + lockfile churn turned off => exit 0 (not strict), exit 1 (strict)
+    let out_ov = run_cli(&repo, &["preflight", "--format", "json"], &[]);
+    assert_eq!(
+        out_ov.status.code(),
+        Some(0),
+        "expected exit 0 with downgraded dbg! and clean tree: {}",
+        String::from_utf8_lossy(&out_ov.stdout)
+    );
+    let ov_v: Value = serde_json::from_slice(&out_ov.stdout).unwrap();
+    let findings = ov_v["findings"].as_array().unwrap();
+    assert!(
+        !findings.iter().any(|f| f["check"] == "diff-lockfile-churn"),
+        "off rule should be suppressed"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["check"] == "diff-debug-artifacts" && f["severity"] == "WARN"),
+        "warn override should downgrade FAIL to WARN"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["check"] == "git-clean" && f["severity"] == "PASS"),
+        "fail override must keep PASS as PASS"
+    );
+
+    // Now make working tree dirty -> `git-clean = "fail"` must turn WARN into FAIL (exit 1 without --strict)!
+    fs::write(repo.join("dirty.tmp"), "dirty\n").unwrap();
+    let out_dirty = run_cli(&repo, &["preflight", "--format", "json"], &[]);
+    assert_eq!(out_dirty.status.code(), Some(1));
+    let dirty_v: Value = serde_json::from_slice(&out_dirty.stdout).unwrap();
+    assert!(
+        dirty_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "git-clean" && f["severity"] == "FAIL")
+    );
+
+    // 5. --sarif-out writes valid SARIF 2.1.0 alongside --format github in one run,
+    //    and strict ContractToml validation rejects unknown fields, wrong schema, and 0 thresholds.
+    let sarif_path = tmp.path().join("out/preflight.sarif");
+    let sarif_s = sarif_path.to_string_lossy().into_owned();
+    let out_both = run_cli(
+        &repo,
+        &["preflight", "--format", "github", "--sarif-out", &sarif_s],
+        &[],
+    );
+    assert_eq!(out_both.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_both.stdout).contains("::error title=git-clean::"));
+    let sarif_v: Value =
+        serde_json::from_str(&fs::read_to_string(&sarif_path).unwrap()).expect("valid SARIF file");
+    assert_eq!(sarif_v["version"], "2.1.0");
+    assert!(!sarif_v["runs"][0]["results"].as_array().unwrap().is_empty());
+
+    for (name, bad_toml) in [
+        ("unknown-key.toml", "[pr]\nmax_line = 200\n"),
+        ("bad-schema.toml", "schema = \"contributoor.contract/99\"\n"),
+        ("zero-limit.toml", "[pr]\nmax_lines = 0\n"),
+    ] {
+        let p = tmp.path().join(name);
+        fs::write(&p, bad_toml).unwrap();
+        let ps = p.to_string_lossy().into_owned();
+        let bad_sarif = tmp.path().join(format!("{name}.sarif"));
+        let bad_sarif_s = bad_sarif.to_string_lossy().into_owned();
+        let out_bad_c = run_cli(
+            tmp.path(),
+            &[
+                "preflight",
+                "--contract",
+                &ps,
+                "--title",
+                "fix(cli): test",
+                "--sarif-out",
+                &bad_sarif_s,
+            ],
+            &[],
+        );
+        assert_eq!(
+            out_bad_c.status.code(),
+            Some(2),
+            "expected contract {name} to fail with exit 2"
+        );
+        assert!(
+            !bad_sarif.exists(),
+            "--sarif-out must not write a 0-byte file on exit 2"
+        );
+    }
+}
+
+#[test]
+fn e2e_v02_remote_pr_doctor_ledger_sync_scout_filters_and_rich_rules() {
+    let server = LoopbackServer::start(move |req| {
+        if req.path == "/graphql" {
+            let payload: Value = serde_json::from_str(&req.body).unwrap();
+            let query = payload["query"].as_str().unwrap();
+            let owner = payload["variables"]["owner"].as_str().unwrap_or("");
+            let name = payload["variables"]["name"].as_str().unwrap_or("");
+
+            // Remote PR preflight or ledger sync query
+            if query.contains("pullRequest(number: $number)") {
+                let num = payload["variables"]["number"].as_u64().unwrap_or(1);
+                if num == 77 {
+                    // Bad PR: merge commit, missing DCO, secret in patch, sloppy body
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": {
+                                    "nameWithOwner": format!("{owner}/{name}"),
+                                    "pullRequest": {
+                                        "number": 77,
+                                        "title": "Fix bug",
+                                        "body": "This pull request aims to provide a comprehensive, robust solution.",
+                                        "state": "OPEN",
+                                        "isDraft": false,
+                                        "url": format!("https://github.com/{owner}/{name}/pull/77"),
+                                        "baseRefName": "main",
+                                        "headRefName": "fix/bad",
+                                        "additions": 10,
+                                        "deletions": 2,
+                                        "changedFiles": 1,
+                                        "commits": {
+                                            "totalCount": 2,
+                                            "nodes": [
+                                                {
+                                                    "commit": {
+                                                        "abbreviatedOid": "111aaaa",
+                                                        "messageHeadline": "wip bad",
+                                                        "messageBody": "",
+                                                        "parents": { "totalCount": 1 }
+                                                    }
+                                                },
+                                                {
+                                                    "commit": {
+                                                        "abbreviatedOid": "222bbbb",
+                                                        "messageHeadline": "Merge branch main",
+                                                        "messageBody": "",
+                                                        "parents": { "totalCount": 2 }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                if num == 78 {
+                    // Clean PR
+                    return StubResponse::ok_json(
+                        json!({
+                            "data": {
+                                "repository": {
+                                    "nameWithOwner": format!("{owner}/{name}"),
+                                    "pullRequest": {
+                                        "number": 78,
+                                        "title": "fix(parser): guard empty slice",
+                                        "body": "Fixes #12\n\nEmpty input panicked on index 0.\n\nRan `cargo test`.",
+                                        "state": "OPEN",
+                                        "isDraft": false,
+                                        "url": format!("https://github.com/{owner}/{name}/pull/78"),
+                                        "baseRefName": "main",
+                                        "headRefName": "fix/empty-slice",
+                                        "additions": 4,
+                                        "deletions": 1,
+                                        "changedFiles": 1,
+                                        "commits": {
+                                            "totalCount": 1,
+                                            "nodes": [{
+                                                "commit": {
+                                                    "abbreviatedOid": "333cccc",
+                                                    "messageHeadline": "fix(parser): guard empty slice",
+                                                    "messageBody": "Signed-off-by: Dev User <dev@example.org>",
+                                                    "parents": { "totalCount": 1 }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                // Ledger sync PR states
+                let state = match num {
+                    101 => "MERGED",
+                    102 => "CLOSED",
+                    _ => "OPEN",
+                };
+                return StubResponse::ok_json(
+                    json!({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "number": num,
+                                    "state": state,
+                                    "isDraft": false,
+                                    "url": format!("https://github.com/{owner}/{name}/pull/{num}")
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+
+            // Scout query with 3 issues (recent bug, old bug, excluded-label bug)
+            if query.contains("issues(states: OPEN, first: $limit") {
+                return StubResponse::ok_json(
+                    json!({
+                        "data": {
+                            "repository": {
+                                "nameWithOwner": format!("{owner}/{name}"),
+                                "issues": {
+                                    "nodes": [
+                                        {
+                                            "number": 10,
+                                            "title": "Crash on empty input",
+                                            "url": format!("https://github.com/{owner}/{name}/issues/10"),
+                                            "body": "Steps to reproduce:\n1. Pass empty string.\nExpected behavior: no crash.\n```text\npanic\n```",
+                                            "createdAt": "2026-12-28T10:00:00Z",
+                                            "updatedAt": "2026-12-31T10:00:00Z",
+                                            "author": { "login": "alice" },
+                                            "assignees": { "totalCount": 0 },
+                                            "labels": { "nodes": [{ "name": "bug" }, { "name": "cli" }] },
+                                            "comments": { "totalCount": 1, "nodes": [] },
+                                            "timelineItems": { "nodes": [] }
+                                        },
+                                        {
+                                            "number": 11,
+                                            "title": "Old crash from last year",
+                                            "url": format!("https://github.com/{owner}/{name}/issues/11"),
+                                            "body": "Steps to reproduce:\n1. Old issue.\nExpected behavior: ok.\n```text\npanic\n```",
+                                            "createdAt": "2025-01-01T10:00:00Z",
+                                            "updatedAt": "2025-02-01T10:00:00Z",
+                                            "author": { "login": "bob" },
+                                            "assignees": { "totalCount": 0 },
+                                            "labels": { "nodes": [{ "name": "bug" }] },
+                                            "comments": { "totalCount": 0, "nodes": [] },
+                                            "timelineItems": { "nodes": [] }
+                                        },
+                                        {
+                                            "number": 12,
+                                            "title": "Crash in macos metal shader",
+                                            "url": format!("https://github.com/{owner}/{name}/issues/12"),
+                                            "body": "Steps to reproduce:\n1. Run shader.\nExpected behavior: ok.\n```text\npanic\n```",
+                                            "createdAt": "2026-12-29T10:00:00Z",
+                                            "updatedAt": "2026-12-31T10:00:00Z",
+                                            "author": { "login": "carol" },
+                                            "assignees": { "totalCount": 0 },
+                                            "labels": { "nodes": [{ "name": "bug" }, { "name": "gpu" }] },
+                                            "comments": { "totalCount": 0, "nodes": [] },
+                                            "timelineItems": { "nodes": [] }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+
+            // Rules / Health query with DCO commits, Cargo.toml workspace, CLA & DCO workflows
+            let mut merged_prs = Vec::new();
+            for n in 1..=5 {
+                merged_prs.push(json!({
+                    "number": 200 + n,
+                    "title": format!("fix(core): clean fix #{n}"),
+                    "body": "Fixes #10\n\n## Problem\nDetails.\n\n## Verification\nRan cargo test.",
+                    "baseRefName": "main",
+                    "authorAssociation": "CONTRIBUTOR",
+                    "createdAt": "2026-12-30T10:00:00Z",
+                    "mergedAt": "2026-12-30T14:00:00Z",
+                    "additions": 20,
+                    "deletions": 5,
+                    "changedFiles": 2,
+                    "author": { "login": format!("ext{n}"), "__typename": "User" },
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "messageBody": "Signed-off-by: Ext Contributor <ext@example.org>"
+                            }
+                        }]
+                    }
+                }));
+            }
+
+            return StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": format!("{owner}/{name}"),
+                            "stargazerCount": 9000,
+                            "isArchived": false,
+                            "pushedAt": "2026-12-31T12:00:00Z",
+                            "defaultBranchRef": { "name": "main" },
+                            "primaryLanguage": { "name": "Rust" },
+                            "openIssues": { "totalCount": 25 },
+                            "openPRs": { "totalCount": 5 },
+                            "mergedPRs": { "nodes": merged_prs },
+                            "rootTree": { "entries": [{ "name": "Cargo.toml" }, { "name": "CONTRIBUTING.md" }] },
+                            "scriptsTree": { "entries": [] },
+                            "githubTree": { "entries": [] },
+                            "workflowsTree": { "entries": [{ "name": "dco.yml" }, { "name": "cla-assistant.yml" }] }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+
+        // REST endpoints
+        if req.path == "/rate_limit" {
+            return StubResponse::ok_json(
+                json!({
+                    "resources": {
+                        "core": { "limit": 5000, "remaining": 4950, "reset": 1900000000 },
+                        "graphql": { "limit": 5000, "remaining": 4990, "reset": 1900000000 }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/demo/pulls/77/files") {
+            let fake_aws = format!("{}{}", "AKIA", "9X7M2K4Q8P3R5T1W");
+            return StubResponse::ok_json(
+                json!([{
+                    "filename": "src/main.rs",
+                    "status": "modified",
+                    "additions": 10,
+                    "deletions": 2,
+                    "patch": format!("@@ -1,2 +1,4 @@\n fn main() {{\n+    let k = \"{fake_aws}\";\n+    dbg!(k);\n }}")
+                }])
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/demo/pulls/78/files") {
+            return StubResponse::ok_json(
+                json!([{
+                    "filename": "src/parser.rs",
+                    "status": "modified",
+                    "additions": 4,
+                    "deletions": 1,
+                    "patch": "@@ -1,1 +1,4 @@\n+pub fn parse(s: &str) -> bool {\n+    !s.is_empty()\n+}"
+                }])
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/demo/contents/Cargo.toml") {
+            return StubResponse::ok_json(
+                json!({
+                    "encoding": "base64",
+                    "content": b64("[workspace]\nmembers = [\"./crates/*\", \"cli\"]\n")
+                })
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/demo/contents/crates") {
+            return StubResponse::ok_json(
+                json!([
+                    { "name": "core", "type": "dir" },
+                    { "name": "parser", "type": "dir" },
+                    { "name": "README.md", "type": "file" }
+                ])
+                .to_string(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/repos/org/demo/contents/CONTRIBUTING.md")
+        {
+            return StubResponse::ok_json(
+                json!({
+                    "encoding": "base64",
+                    "content": b64("All commits require Signed-off-by (git commit -s).\n")
+                })
+                .to_string(),
+            );
+        }
+        StubResponse::not_found()
+    });
+
+    let tmp = TempDir::new("v02-remote");
+    let cache_dir = tmp.path().join("cache");
+    let state_dir = tmp.path().join("state");
+    let cfg_dir = tmp.path().join("cfg");
+    let cache_s = cache_dir.to_string_lossy().into_owned();
+    let state_s = state_dir.to_string_lossy().into_owned();
+    let cfg_s = cfg_dir.to_string_lossy().into_owned();
+    let api = server.base_url().to_string();
+    let envs = [
+        ("CONTRIBUTOOR_TRANSPORT", "http"),
+        ("CONTRIBUTOOR_GITHUB_API_URL", api.as_str()),
+        ("CONTRIBUTOOR_CACHE_DIR", cache_s.as_str()),
+        ("CONTRIBUTOOR_STATE_DIR", state_s.as_str()),
+        ("CONTRIBUTOOR_CONFIG_DIR", cfg_s.as_str()),
+    ];
+
+    // 1. Remote PR preflight: bad PR fails cleanly, clean PR passes!
+    let out_bad_pr = run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--pr",
+            "org/demo#77",
+            "--check-commits",
+            "--require-dco",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(out_bad_pr.status.code(), Some(1));
+    let bad_pr_v: Value = serde_json::from_slice(&out_bad_pr.stdout).unwrap();
+    assert_eq!(bad_pr_v["target_pr"], "org/demo#77 (OPEN)");
+    let bad_checks: Vec<&str> = bad_pr_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "FAIL")
+        .filter_map(|f| f["check"].as_str())
+        .collect();
+    for expected in [
+        "git-rebase",
+        "git-commit-messages",
+        "git-dco",
+        "diff-secrets",
+        "diff-debug-artifacts",
+        "anti-slop-prose",
+    ] {
+        assert!(
+            bad_checks.contains(&expected),
+            "remote PR #77 missing expected FAIL '{expected}' in {bad_checks:?}"
+        );
+    }
+
+    let out_good_pr = run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--pr",
+            "https://github.com/org/demo/pull/78",
+            "--check-commits",
+            "--require-dco",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(
+        out_good_pr.status.code(),
+        Some(0),
+        "clean remote PR #78 failed: {}",
+        String::from_utf8_lossy(&out_good_pr.stdout)
+    );
+    let good_pr_v: Value = serde_json::from_slice(&out_good_pr.stdout).unwrap();
+    assert_eq!(good_pr_v["status"], "READY");
+
+    // 2. `doctor` reports live rate-limit budget and works `--offline` without hitting server.
+    let out_doc = run_cli(tmp.path(), &["doctor", "--format", "json"], &envs);
+    assert_eq!(
+        out_doc.status.code(),
+        Some(0),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out_doc.stdout)
+    );
+    let doc_v: Value = serde_json::from_slice(&out_doc.stdout).unwrap();
+    assert_eq!(doc_v["schema"], "contributoor.doctor/1");
+    assert_eq!(doc_v["ok"], true);
+    assert_eq!(doc_v["rate_limit"]["core"]["remaining"], 4950);
+    assert_eq!(doc_v["rate_limit"]["graphql"]["remaining"], 4990);
+
+    let reqs_before_offline = server.request_count();
+    let out_doc_off = run_cli(
+        tmp.path(),
+        &["doctor", "--offline", "--format", "json"],
+        &envs,
+    );
+    assert_eq!(out_doc_off.status.code(), Some(0));
+    assert_eq!(
+        server.request_count(),
+        reqs_before_offline,
+        "doctor --offline must not send network requests"
+    );
+
+    // 3. `ledger sync`: dry-run previews changes without mutating, live sync updates stages.
+    for (issue, title, stage, pr_url) in [
+        (
+            "org/demo#10",
+            "Merged fix",
+            "pr-open",
+            "https://github.com/org/demo/pull/101",
+        ),
+        (
+            "org/demo#11",
+            "Closed fix",
+            "in-review",
+            "https://github.com/org/demo/pull/102",
+        ),
+        (
+            "org/demo#12",
+            "Opened fix",
+            "reproduced",
+            "https://github.com/org/demo/pull/103",
+        ),
+    ] {
+        let out_add = run_cli(
+            tmp.path(),
+            &[
+                "ledger", "add", issue, title, "--stage", stage, "--pr-url", pr_url,
+            ],
+            &envs,
+        );
+        assert_eq!(out_add.status.code(), Some(0));
+    }
+
+    let out_dry = run_cli(
+        tmp.path(),
+        &["ledger", "sync", "--dry-run", "--format", "json"],
+        &envs,
+    );
+    assert_eq!(out_dry.status.code(), Some(0));
+    let dry_v: Value = serde_json::from_slice(&out_dry.stdout).unwrap();
+    assert_eq!(dry_v["schema"], "contributoor.ledger/1");
+    assert_eq!(dry_v["dry_run"], true);
+    assert_eq!(dry_v["updated"], 3);
+
+    // Ensure dry-run did not modify ledger.json
+    let out_list_pre = run_cli(tmp.path(), &["ledger", "list", "--format", "json"], &envs);
+    let pre_v: Value = serde_json::from_slice(&out_list_pre.stdout).unwrap();
+    assert_eq!(pre_v["items"][0]["stage"], "pr-open");
+
+    let out_sync = run_cli(tmp.path(), &["ledger", "sync", "--format", "json"], &envs);
+    assert_eq!(out_sync.status.code(), Some(0));
+    let sync_v: Value = serde_json::from_slice(&out_sync.stdout).unwrap();
+    assert_eq!(sync_v["updated"], 3);
+
+    let out_list_post = run_cli(tmp.path(), &["ledger", "list", "--format", "json"], &envs);
+    let post_v: Value = serde_json::from_slice(&out_list_post.stdout).unwrap();
+    assert_eq!(post_v["items"][0]["stage"], "merged");
+    assert_eq!(post_v["items"][1]["stage"], "closed");
+    assert_eq!(post_v["items"][2]["stage"], "pr-open");
+
+    // 4. Smarter `scout`: --since, --label, --exclude-label, and --weighted
+    let out_scout = run_cli(
+        tmp.path(),
+        &[
+            "scout",
+            "org/demo",
+            "--since",
+            "30",
+            "--label",
+            "bug",
+            "--exclude-label",
+            "gpu",
+            "--weighted",
+            "--explain",
+            "--format",
+            "json",
+        ],
+        &envs,
+    );
+    assert_eq!(
+        out_scout.status.code(),
+        Some(0),
+        "scout failed: {}",
+        String::from_utf8_lossy(&out_scout.stderr)
+    );
+    let scout_v: Value = serde_json::from_slice(&out_scout.stdout).unwrap();
+    assert_eq!(scout_v["count"], 1, "expected only #10: {scout_v}");
+    assert_eq!(scout_v["opportunities"][0]["number"], 10);
+    assert!(scout_v["opportunities"][0]["repo_health_score"].is_u64());
+    assert_eq!(scout_v["opportunities"][0]["repo_verdict"], "PRIME");
+    assert!(
+        scout_v["opportunities"][0]["breakdown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["factor"] == "repo-health")
+    );
+
+    // 5. Richer `rules`: DCO, CLA workflows, workspace scopes, and `#:schema` in TOML output
+    let out_rules = run_cli(
+        tmp.path(),
+        &["rules", "org/demo", "--format", "json"],
+        &envs,
+    );
+    assert_eq!(out_rules.status.code(), Some(0));
+    let rules_v: Value = serde_json::from_slice(&out_rules.stdout).unwrap();
+    assert_eq!(rules_v["require_dco"], true);
+    let scopes: Vec<&str> = rules_v["workspace_scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(scopes, vec!["cli", "core", "parser"]);
+    let clas: Vec<&str> = rules_v["sources"]["cla_workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(clas, vec!["cla-assistant.yml", "dco.yml"]);
+
+    let out_rules_toml = run_cli(
+        tmp.path(),
+        &["rules", "org/demo", "--format", "toml"],
+        &envs,
+    );
+    assert_eq!(out_rules_toml.status.code(), Some(0));
+    let toml_s = String::from_utf8_lossy(&out_rules_toml.stdout);
+    assert!(toml_s.starts_with("#:schema https://"));
+    let parsed_toml: toml::Value = toml::from_str(&toml_s).expect("valid rules TOML");
+    assert_eq!(parsed_toml["pr"]["require_dco"].as_bool(), Some(true));
+
+    // 6. Review Pass 1 regressions:
+    //    - `doctor --offline` fails (exit 1) when user targets.toml is corrupt.
+    //    - `ledger sync --all` transitions a reopened PR (`Closed` -> `pr-open`) and exits 2 when all queries fail.
+    //    - `scout --weighted` matches renamed repos via GraphQL `nameWithOwner` (`oldorg/demo` -> `neworg/demo`).
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("targets.toml"), "[[targets]\nbroken").unwrap();
+    let out_bad_doc = run_cli(
+        tmp.path(),
+        &["doctor", "--offline", "--format", "json"],
+        &envs,
+    );
+    assert_eq!(
+        out_bad_doc.status.code(),
+        Some(1),
+        "doctor should fail on corrupt targets.toml: {}",
+        String::from_utf8_lossy(&out_bad_doc.stdout)
+    );
+    let bad_doc_v: Value = serde_json::from_slice(&out_bad_doc.stdout).unwrap();
+    assert_eq!(bad_doc_v["ok"], false);
+    fs::remove_file(cfg_dir.join("targets.toml")).unwrap();
+
+    let out_close = run_cli(
+        tmp.path(),
+        &["ledger", "update", "org/demo#12", "closed"],
+        &envs,
+    );
+    assert_eq!(out_close.status.code(), Some(0));
+    let out_reopen = run_cli(
+        tmp.path(),
+        &["--no-cache", "ledger", "sync", "--all", "--format", "json"],
+        &envs,
+    );
+    assert_eq!(out_reopen.status.code(), Some(0));
+    let out_list_reopen = run_cli(tmp.path(), &["ledger", "list", "--format", "json"], &envs);
+    let reopen_v: Value = serde_json::from_slice(&out_list_reopen.stdout).unwrap();
+    assert_eq!(reopen_v["items"][2]["stage"], "pr-open");
+
+    let fail_srv = LoopbackServer::start(|_| StubResponse {
+        status: 401,
+        reason: "Unauthorized",
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"{"message":"Bad credentials"}"#.into(),
+    });
+    let fail_api = fail_srv.base_url().to_string();
+    let out_sync_fail = run_cli(
+        tmp.path(),
+        &["--no-cache", "ledger", "sync"],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", fail_api.as_str()),
+            ("CONTRIBUTOOR_STATE_DIR", state_s.as_str()),
+        ],
+    );
+    assert_eq!(
+        out_sync_fail.status.code(),
+        Some(2),
+        "all-failed ledger sync must exit 2"
+    );
+
+    let rename_srv = LoopbackServer::start(|req| {
+        let payload: Value = serde_json::from_str(&req.body).unwrap();
+        let query = payload["query"].as_str().unwrap();
+        if query.contains("issues(states: OPEN, first: $limit") {
+            return StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": "neworg/demo",
+                            "issues": {
+                                "nodes": [{
+                                    "number": 55,
+                                    "title": "Crash on renamed repo",
+                                    "url": "https://github.com/neworg/demo/issues/55",
+                                    "body": "Steps to reproduce:\n1. Run.\nExpected behavior: works.\n```text\npanic\n```",
+                                    "createdAt": "2026-12-30T10:00:00Z",
+                                    "updatedAt": "2026-12-31T10:00:00Z",
+                                    "author": { "login": "alice" },
+                                    "assignees": { "totalCount": 0 },
+                                    "labels": { "nodes": [{ "name": "bug" }] },
+                                    "comments": { "totalCount": 0, "nodes": [] },
+                                    "timelineItems": { "nodes": [] }
+                                }]
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        StubResponse::ok_json(
+            json!({
+                "data": {
+                    "repository": {
+                        "nameWithOwner": "neworg/demo",
+                        "stargazerCount": 500,
+                        "isArchived": false,
+                        "pushedAt": "2026-12-31T12:00:00Z",
+                        "defaultBranchRef": { "name": "main" },
+                        "primaryLanguage": { "name": "Rust" },
+                        "openIssues": { "totalCount": 5 },
+                        "openPRs": { "totalCount": 2 },
+                        "mergedPRs": { "nodes": [] },
+                        "rootTree": { "entries": [{ "name": "CONTRIBUTING.md" }] },
+                        "githubTree": { "entries": [] },
+                        "workflowsTree": { "entries": [] }
+                    }
+                }
+            })
+            .to_string(),
+        )
+    });
+    let rename_api = rename_srv.base_url().to_string();
+    let out_ren = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "scout",
+            "oldorg/demo",
+            "--weighted",
+            "--format",
+            "json",
+        ],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", rename_api.as_str()),
+        ],
+    );
+    assert_eq!(out_ren.status.code(), Some(0));
+    let ren_v: Value = serde_json::from_slice(&out_ren.stdout).unwrap();
+    assert_eq!(ren_v["opportunities"][0]["repo"], "neworg/demo");
+    assert!(
+        ren_v["opportunities"][0]["repo_health_score"].is_u64(),
+        "renamed repo lost health weighting: {ren_v}"
+    );
+
+    // 7. Review Pass 2 #3: Remote PR with >100 commits (`totalCount: 101`, 100 fetched) MUST emit
+    //    `git-commits-truncation` WARN so `--strict` fails closed rather than silently passing!
+    let trunc_srv = LoopbackServer::start(|req| {
+        if req.path == "/graphql" {
+            return StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": "org/huge",
+                            "pullRequest": {
+                                "number": 99,
+                                "title": "fix(core): clean title",
+                                "body": "Fixes #5\n\nClean fix.\n\nRan `cargo test`.",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/org/huge/pull/99",
+                                "baseRefName": "main",
+                                "headRefName": "fix/huge",
+                                "additions": 2,
+                                "deletions": 1,
+                                "changedFiles": 1,
+                                "commits": {
+                                    "totalCount": 101,
+                                    "nodes": [{
+                                        "commit": {
+                                            "abbreviatedOid": "aaa1111",
+                                            "messageHeadline": "fix(core): clean commit",
+                                            "messageBody": "Signed-off-by: Dev <dev@example.org>",
+                                            "parents": { "totalCount": 1 }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/huge/pulls/99/files") {
+            return StubResponse::ok_json(
+                json!([{
+                    "filename": "src/lib.rs",
+                    "status": "modified",
+                    "additions": 2,
+                    "deletions": 1,
+                    "changes": 3,
+                    "patch": "@@ -1,1 +1,2 @@\n+pub fn ok() -> bool { true }"
+                }])
+                .to_string(),
+            );
+        }
+        StubResponse::not_found()
+    });
+    let trunc_api = trunc_srv.base_url().to_string();
+    let out_trunc = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "preflight",
+            "--pr",
+            "org/huge#99",
+            "--check-commits",
+            "--require-dco",
+            "--strict",
+            "--format",
+            "json",
+        ],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", trunc_api.as_str()),
+        ],
+    );
+    assert_eq!(
+        out_trunc.status.code(),
+        Some(1),
+        "partial remote commits under --strict must fail closed: {}",
+        String::from_utf8_lossy(&out_trunc.stdout)
+    );
+    let trunc_v: Value = serde_json::from_slice(&out_trunc.stdout).unwrap();
+    assert!(
+        trunc_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "git-commits-truncation" && f["severity"] == "WARN"),
+        "missing git-commits-truncation WARN: {trunc_v}"
+    );
+
+    // 8. Review Pass 3 #2: SARIF `artifactLocation.uri` must percent-encode RFC 3986
+    //    reserved/non-ASCII chars (`[`, `]`, `:`, UTF-8) for Next.js routes and Linux colons.
+    let sarif_uri_srv = LoopbackServer::start(|req| {
+        if req.path == "/graphql" {
+            return StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": "org/web",
+                            "pullRequest": {
+                                "number": 10,
+                                "title": "fix(web): route check",
+                                "body": "Fixes #1\nRan tests.",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/org/web/pull/10",
+                                "baseRefName": "main",
+                                "headRefName": "fix/route",
+                                "additions": 2,
+                                "deletions": 0,
+                                "changedFiles": 2,
+                                "commits": {
+                                    "totalCount": 1,
+                                    "nodes": [{
+                                        "commit": {
+                                            "abbreviatedOid": "bbb2222",
+                                            "messageHeadline": "fix(web): route check",
+                                            "messageBody": "",
+                                            "parents": { "totalCount": 1 }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/org/web/pulls/10/files") {
+            let fake_aws = format!("{}{}", "AKIA", "9X7M2K4Q8P3R5T1W");
+            return StubResponse::ok_json(
+                json!([
+                    {
+                        "filename": "app/users/[id]/caf\u{00E9}.tsx",
+                        "status": "added",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -0,0 +1,1 @@\n+console.log('hi');"
+                    },
+                    {
+                        "filename": "pkg:v1/secret.rs",
+                        "status": "added",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": format!("@@ -0,0 +1,1 @@\n+let k = \"{fake_aws}\";")
+                    }
+                ])
+                .to_string(),
+            );
+        }
+        StubResponse::not_found()
+    });
+    let sarif_uri_api = sarif_uri_srv.base_url().to_string();
+    let out_sarif_uri = run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "preflight",
+            "--pr",
+            "org/web#10",
+            "--format",
+            "sarif",
+        ],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", sarif_uri_api.as_str()),
+        ],
+    );
+    assert_eq!(out_sarif_uri.status.code(), Some(1));
+    let su_v: Value = serde_json::from_slice(&out_sarif_uri.stdout).unwrap();
+    let su_results = su_v["runs"][0]["results"].as_array().unwrap();
+    let debug_uri = su_results
+        .iter()
+        .find(|r| r["ruleId"] == "diff-debug-artifacts")
+        .unwrap()["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        .as_str()
+        .unwrap();
+    assert_eq!(debug_uri, "app/users/%5Bid%5D/caf%C3%A9.tsx");
+    let secret_uri = su_results
+        .iter()
+        .find(|r| r["ruleId"] == "diff-secrets")
+        .unwrap()["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        .as_str()
+        .unwrap();
+    assert_eq!(secret_uri, "pkg%3Av1/secret.rs");
 }

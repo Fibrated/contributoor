@@ -7,34 +7,74 @@
 
 A fast, auditable, strictly read-only open-source contribution CLI written in Rust.
 
-Small open-source teams spend more time closing noisy drive-by pull requests than merging real fixes. `contributoor` flips that workflow: measure which repositories actively merge external fixes, rank open issues with zero competing PRs, synthesize a repository's written and unwritten PR rules from real docs and merged PRs, generate Trojan-Source-sanitized briefs, and run a deterministic local preflight gate before pushing.
+Small open-source teams spend more time closing noisy drive-by pull requests than merging real fixes. `contributoor` flips that workflow: measure which repositories actively merge external fixes, rank open issues with zero competing PRs, synthesize a repository's written and unwritten PR rules from real docs and merged PRs, generate Trojan-Source-sanitized briefs, and run a deterministic PR preflight gate locally, in CI, or read-only against any open GitHub PR.
+
+![contributoor preflight demo](assets/demo.svg)
 
 - **Read-only by construction:** never forks, pushes, comments, opens PRs, or runs GraphQL mutations/subscriptions. Enforced at the `GitHubTransport` boundary (`get_json` and lexically validated read-only `graphql_query` only).
-- **Lean, auditable Rust:** `#![forbid(unsafe_code)]`, 10 direct dependencies, pure-Rust `rustls` TLS (zero `tokio`, zero OpenSSL, zero AI/LLM wrappers), single ~4.6 MiB native binary.
-- **Zero-flag local preflight:** works from any subdirectory or git worktree, auto-detects upstream base refs and `.github/contributoor.toml`, catches secrets, leaked local paths, stray debug prints, and AI-slop PR prose, and emits terminal tables, Markdown, versioned JSON, SARIF 2.1.0, or GitHub Actions annotations.
-- **Opt-in script execution & sanitization:** repo guardrail scripts never run unless `--run-guardrails` is explicitly passed (with path confinement and timeout). External GitHub text in `brief` is stripped of Trojan-Source bidi/invisible controls and wrapped in untrusted-content fences.
+- **Lean, auditable Rust:** `#![forbid(unsafe_code)]`, minimal pure-Rust dependencies with `rustls` TLS (enforced by `cargo-deny` in CI: zero `tokio`, zero OpenSSL, zero `reqwest`, zero AI/LLM wrappers), single ~5 MiB native binary.
+- **Zero-flag preflight everywhere:** runs from any subdirectory or git worktree, audits remote pull requests read-only (`--pr owner/repo#N`), loads `.github/contributoor.toml` (with published JSON Schema), checks commit subjects and DCO sign-off, catches secrets, leaked local paths, stray debug prints, and AI-slop PR prose, and emits terminal tables, Markdown, versioned JSON, SARIF 2.1.0, or GitHub Actions annotations.
+- **Supply-chain & content safety:** release archives publish `SHA256SUMS` and SLSA build provenance attestations; `install.sh`, `install.ps1`, and `action.yml` verify SHA-256 checksums before execution; repo guardrail scripts run only on explicit `--run-guardrails` with path confinement and timeout; external GitHub text in `brief` is stripped of Trojan-Source bidi/invisible controls and wrapped in untrusted-content fences.
 
 ## Install
 
-### Prebuilt binaries
+### Shell / PowerShell installer (SHA-256 verified)
 
-Download archives and `SHA256SUMS` from [GitHub Releases](https://github.com/Fibrated/contributoor/releases/latest) (Linux, macOS, Windows on `x86_64` and `aarch64`), or install via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+Linux and macOS:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Fibrated/contributoor/main/install.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Fibrated/contributoor/main/install.ps1 | iex
+```
+
+### Cargo / binstall
 
 ```sh
 cargo binstall contributoor
 ```
 
-### From Git or source (Rust 1.85+)
+Or build from source (Rust 1.85+):
 
 ```sh
 cargo install --git https://github.com/Fibrated/contributoor --locked
 ```
 
-Or from a local checkout:
+Prebuilt archives (`x86_64` and `aarch64` for Linux, macOS, and Windows), `SHA256SUMS`, and build provenance attestations are published on [GitHub Releases](https://github.com/Fibrated/contributoor/releases/latest).
 
-```sh
-cargo install --locked --path .
+## GitHub Action
+
+Drop `contributoor` into any repository workflow to gate pull requests without writing custom shell scripts:
+
+```yaml
+name: PR Preflight
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: Fibrated/contributoor@v0
+        with:
+          check-commits: "true"
+          strict: "false"
 ```
+
+Optional inputs: `version` (default `latest`), `base`, `title`, `body`, `format` (`github|sarif|table|markdown|json`), `strict`, `check-commits`, `require-dco`, `skip-bots` (default `true`), `run-guardrails` (default `false`), and `sarif-file` (for GitHub Code Scanning uploads).
 
 ## Commands
 
@@ -44,25 +84,30 @@ All target-taking commands accept `owner/repo`, `owner/repo#123`, or full GitHub
 |---|---|
 | `contributoor targets` | List bundled presets (`small-teams`, `rust`, `python`, `typescript`) or user `targets.toml` |
 | `contributoor health [TARGET ...]` | Parallel receptiveness scoring (`0-100`, `PRIME\|GOOD\|SELECTIVE\|HARD`) with `--explain` |
-| `contributoor scout [TARGET ...]` | Parallel ranking of open issues with zero competing PRs and neutral `--platform` matching |
-| `contributoor rules <target>` | Synthesize a repo's empirical PR contract from docs, workflows, and the last 25 merged PRs |
+| `contributoor scout [TARGET ...]` | Parallel open-issue ranking (`--weighted`, `--since`, `--label`, `--exclude-label`, `--platform`) |
+| `contributoor rules <target>` | Synthesize a repo's PR contract (titles, headings, DCO, workspace scopes, CLA/triage workflows) |
 | `contributoor brief <target>` | Write sanitized `BRIEF.md`, tailored `PR_DRAFT.md`, and `contract.json` into `.contributoor/` |
-| `contributoor preflight` | Run deterministic git hygiene, diff safety, secret/path leak, and anti-slop PR checks |
-| `contributoor ledger` | Track local contributions (`add`, `list`, `update`, `stats`) in the platform state directory |
+| `contributoor preflight` | Deterministic local or remote (`--pr`) PR quality gate with commit, DCO, secret, path, and anti-slop checks |
+| `contributoor ledger` | Track local contributions (`add`, `list`, `update`, `stats`, read-only `sync`) |
+| `contributoor doctor` | Verify `git`/`gh`, active transport, live GitHub rate-limit budget, cache/state paths, and repo contract |
 | `contributoor init` | Bootstrap user `targets.toml` or repository `.github/contributoor.toml` (`--contract`) |
+| `contributoor completions <shell>` | Print shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
 | `contributoor skill print` | Output an optional standalone pro-OSS contribution `SKILL.md` |
 
 ## Usage Examples
 
 ```sh
+# Check environment, GitHub rate-limit budget, cache, and local repo contract
+contributoor doctor
+
 # List bundled presets or filter user targets
 contributoor targets --preset rust
 
 # Score repository receptiveness in parallel with per-factor breakdown
 contributoor health astral-sh/ruff sharkdp/fd --explain
 
-# Rank open issues with zero competing PRs
-contributoor scout --preset small-teams --platform auto --explain
+# Rank open issues with zero competing PRs, weighted by repo receptiveness
+contributoor scout --preset small-teams --weighted --since 30 --label bug --explain
 
 # Synthesize a repo's empirical PR contract as text, JSON, or .github/contributoor.toml
 contributoor rules astral-sh/ruff --format toml
@@ -72,18 +117,21 @@ contributoor brief owner/repo#123
 
 # Run local PR preflight gate (works zero-flag from any subdirectory or git worktree)
 contributoor preflight
-contributoor preflight --title "fix(cli): quote windows paths" --body-file PR_DRAFT.md --strict
+contributoor preflight --check-commits --title "fix(cli): quote windows paths" --body-file PR_DRAFT.md --strict
 
-# Track contributions locally
-contributoor ledger add owner/repo#123 "Quote windows paths" --stage reproduced
-contributoor ledger list
+# Audit an existing GitHub pull request strictly read-only
+contributoor preflight --pr owner/repo#42 --check-commits
 
-# Bootstrap user targets.toml or repo .github/contributoor.toml
+# Track contributions locally and sync remote PR merge/close status read-only
+contributoor ledger add owner/repo#123 "Quote windows paths" --stage pr-open --pr-url https://github.com/owner/repo/pull/456
+contributoor ledger sync
+
+# Bootstrap user targets.toml or repo .github/contributoor.toml (with JSON Schema directive)
 contributoor init
 contributoor init --contract
 
-# Print standalone pro-OSS SKILL.md
-contributoor skill print
+# Generate shell completions
+contributoor completions zsh > "${fpath[1]}/_contributoor"
 ```
 
 ## Preflight Gate Example
@@ -135,9 +183,10 @@ Result: READY | PASS=13 WARN=0 FAIL=0
 
 ## Maintainer Contract (`.github/contributoor.toml`)
 
-Repositories can commit `.github/contributoor.toml` (or `.contributoor.toml`) to declare PR conventions explicitly. `contributoor preflight` loads it automatically, and `contributoor rules <target> --format toml` generates a starter file from empirical repo history.
+Repositories can commit `.github/contributoor.toml` (or `.contributoor.toml`) to declare PR conventions explicitly. `contributoor preflight` loads it automatically (from the PR's base branch when auditing via `--pr`), and `contributoor rules <target> --format toml` generates a starter file from empirical repo history. Editor validation and autocomplete are provided via [schemas/contributoor.contract.schema.json](schemas/contributoor.contract.schema.json).
 
 ```toml
+#:schema https://raw.githubusercontent.com/Fibrated/contributoor/main/schemas/contributoor.contract.schema.json
 schema = "contributoor.contract/1"
 
 [pr]
@@ -145,6 +194,8 @@ base_branch = "main"
 conventional_titles = true
 single_scope = true
 require_linked_issue = false
+require_dco = false
+check_commits = true
 max_lines = 400
 max_files = 12
 max_body_words = 300
@@ -155,31 +206,16 @@ recurring_headings = ["Problem", "Fix", "Verification"]
 scripts = ["scripts/guardrails.sh", "scripts/guardrails.ps1"]
 forbid_terms = []
 ignore_diff_paths = ["tests/**"]
-```
 
-### Use in GitHub Actions
-
-```yaml
-- name: Run contributoor preflight
-  if: github.event_name == 'pull_request' && !endsWith(github.event.pull_request.user.login, '[bot]')
-  env:
-    PR_TITLE: ${{ github.event.pull_request.title }}
-    PR_BODY: ${{ github.event.pull_request.body }}
-    PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-    BASE_REF: origin/${{ github.base_ref }}
-  run: |
-    git checkout --detach "$PR_HEAD_SHA"
-    printf '%s' "$PR_BODY" | contributoor preflight \
-      --base "$BASE_REF" \
-      --allow-detached \
-      --title="$PR_TITLE" \
-      --body-file - \
-      --format github
+# Optional per-check severity overrides ("off", "warn", or "fail"):
+[rules]
+# diff-lockfile-churn = "off"
+# pr-verification = "fail"
 ```
 
 ## Exit Codes, Schemas & Environment
 
-- **Exit codes:** `0` pass, `1` preflight failure (or warning under `--strict`), `2` usage or runtime error.
+- **Exit codes:** `0` pass, `1` preflight/doctor check failure (or warning under `--strict`), `2` usage or runtime error.
 - **Structured outputs:** JSON outputs include `"schema": "contributoor.<cmd>/1"`. `preflight` also supports `--format sarif` (SARIF 2.1.0) and `--format github` (workflow annotations).
 - **Environment variables:**
   - `CONTRIBUTOOR_TRANSPORT` — `auto`, `gh`, or `http`
@@ -190,7 +226,7 @@ ignore_diff_paths = ["tests/**"]
 
 ## Security & Contributing
 
-- See [SECURITY.md](SECURITY.md) for the read-only invariant, opt-in guardrails boundary, sanitization guarantees, and vulnerability reporting.
+- See [SECURITY.md](SECURITY.md) for the read-only invariant, opt-in guardrails boundary, sanitization guarantees, release verification, and vulnerability reporting.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request.
 
 ## License

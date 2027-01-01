@@ -10,14 +10,17 @@ mod common;
 
 use std::fs;
 
+use contributoor::contract::{dco_signoff_re, is_single_scope, issue_link_re};
 use contributoor::github::{
     validate_api_base_url, validate_readonly_graphql, validate_readonly_rest_path,
 };
+use contributoor::ledger::parse_github_pr_url;
 use contributoor::preflight::{
     detect_local_path, detect_secret, unquote_git_path, validate_git_ref,
 };
 use contributoor::sanitize::{
-    fence_untrusted, resolve_confined_path, strip_invisible, validate_safe_slug,
+    fence_untrusted, resolve_confined_path, strip_invisible, validate_relative_path_syntax,
+    validate_safe_slug,
 };
 use contributoor::target::parse_target_spec;
 use contributoor::time::parse_iso8601_unix;
@@ -607,5 +610,575 @@ fn regression_pass2_security_and_detectors() {
         Some(0),
         "huge --max-body-words panicked or failed: {}",
         String::from_utf8_lossy(&out_huge.stderr)
+    );
+}
+
+#[test]
+fn v02_security_pr_url_validation_rule_keys_and_base_branch_isolation() {
+    // 1. Strict GitHub PR URL parsing (rejects issues, non-GitHub hosts, traversal, #0).
+    for bad in [
+        "",
+        "https://github.com/acme/widget/issues/12",
+        "https://evil.example/acme/widget/pull/12",
+        "https://github.com/acme/widget/pull/0",
+        "https://github.com/acme/widget/pull/abc",
+        "https://github.com/../etc/pull/1",
+        "https://github.com/-bad/repo/pull/1",
+    ] {
+        assert!(
+            parse_github_pr_url(bad).is_none(),
+            "expected PR URL parser to reject: {bad:?}"
+        );
+    }
+    assert_eq!(
+        parse_github_pr_url("https://github.com/acme/widget/pull/42?w=1#discussion"),
+        Some(("acme".into(), "widget".into(), 42))
+    );
+
+    // 2. Invalid [rules] override key must fail closed with exit 2.
+    let tmp = common::TempDir::new("bad-rules-key");
+    fs::write(
+        tmp.path().join("bad.toml"),
+        "[rules]\n\"BAD\x1b[31mKEY\" = \"off\"\n",
+    )
+    .unwrap();
+    let bad_toml_s = tmp.path().join("bad.toml").to_string_lossy().into_owned();
+    let out = common::run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--contract",
+            &bad_toml_s,
+            "--title",
+            "fix(cli): test",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains('\x1b'),
+        "ANSI escape leaked in rule error: {stderr:?}"
+    );
+
+    // 3. Remote `preflight --pr` MUST read `.github/contributoor.toml` ONLY from baseRefName
+    //    (never headRefName) AND strip ANSI/bidi from malicious PR title/files/commits/patches.
+    use base64::Engine;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let saw_head_ref = Arc::new(AtomicBool::new(false));
+    let saw_head_ref_srv = Arc::clone(&saw_head_ref);
+
+    let server = common::LoopbackServer::start(move |req| {
+        if req.path == "/graphql" {
+            return common::StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": "sec/repo",
+                            "pullRequest": {
+                                "number": 7,
+                                "title": "Bad\x1b[31m\u{202E} title",
+                                "body": "Fixes #1\nRan cargo test.",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/sec/repo/pull/7",
+                                "baseRefName": "main",
+                                "headRefName": "evil-head",
+                                "additions": 3,
+                                "deletions": 0,
+                                "changedFiles": 1,
+                                "commits": {
+                                    "totalCount": 1,
+                                    "nodes": [{
+                                        "commit": {
+                                            "abbreviatedOid": "abc1234",
+                                            "messageHeadline": "bad\x1b[31m commit",
+                                            "messageBody": "",
+                                            "parents": { "totalCount": 1 }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.path.contains("ref=evil-head") {
+            saw_head_ref_srv.store(true, Ordering::SeqCst);
+        }
+        if req
+            .path
+            .starts_with("/repos/sec/repo/contents/.github/contributoor.toml?ref=main")
+        {
+            let content = base64::engine::general_purpose::STANDARD.encode(
+                b"[pr]\ncheck_commits = true\n[guardrails]\nforbid_terms = [\"secretword\"]\n",
+            );
+            return common::StubResponse::ok_json(
+                json!({ "encoding": "base64", "content": content }).to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/sec/repo/pulls/7/files") {
+            return common::StubResponse::ok_json(
+                json!([{
+                    "filename": "src/a\x1b[31m\u{202E}.rs",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 0,
+                    "patch": "@@ -1,0 +1,2 @@\n+let x = \"secretword\x1b[31m\u{202E}\";\n+dbg!(x);"
+                }])
+                .to_string(),
+            );
+        }
+        common::StubResponse::not_found()
+    });
+
+    let api = server.base_url().to_string();
+    let out = common::run_cli(
+        tmp.path(),
+        &["--no-cache", "preflight", "--pr", "sec/repo#7"],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", api.as_str()),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !saw_head_ref.load(Ordering::SeqCst),
+        "preflight --pr queried PR head branch for contract!"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains('\x1b') && !stdout.contains('\u{202E}'),
+        "malicious ANSI or bidi leaked into remote preflight output: {stdout:?}"
+    );
+    assert!(stdout.contains("diff-forbidden-terms"));
+    assert!(stdout.contains("git-commit-messages"));
+
+    // 4. Review Pass 1 #1, #2, #3:
+    //    - Invisible-char filenames (`tests\u{200B}/evil.rs`, `src/x.md\u{200B}`, decoy `Cargo.toml\u{200B}`)
+    //      must NOT bypass `ignore_diff_paths`, `is_prose_doc_path`, or `diff-lockfile-churn`.
+    //    - Omitted `"patch": null` on a modified/added file must emit `diff-truncation` WARN.
+    //    - `\r` / `\x1b` / `\u{202E}` inside HTML comments or local `--title`/`--body` must never leak.
+    let server2 = common::LoopbackServer::start(move |req| {
+        if req.path == "/graphql" {
+            return common::StubResponse::ok_json(
+                json!({
+                    "data": {
+                        "repository": {
+                            "nameWithOwner": "sec/bypass",
+                            "pullRequest": {
+                                "number": 8,
+                                "title": "fix(core): attempt bypass",
+                                "body": "Fixes #1\n<!-- \r[PASS] spoofed -->\nRan cargo test.",
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/sec/bypass/pull/8",
+                                "baseRefName": "main",
+                                "headRefName": "evil-head",
+                                "additions": 20,
+                                "deletions": 0,
+                                "changedFiles": 4,
+                                "commits": {
+                                    "totalCount": 1,
+                                    "nodes": [{
+                                        "commit": {
+                                            "abbreviatedOid": "def5678",
+                                            "messageHeadline": "fix(core): attempt bypass",
+                                            "messageBody": "",
+                                            "parents": { "totalCount": 1 }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req
+            .path
+            .starts_with("/repos/sec/bypass/contents/.github/contributoor.toml?ref=main")
+        {
+            let content = base64::engine::general_purpose::STANDARD
+                .encode(b"[guardrails]\nignore_diff_paths = [\"tests/**\"]\n");
+            return common::StubResponse::ok_json(
+                json!({ "encoding": "base64", "content": content }).to_string(),
+            );
+        }
+        if req.path.starts_with("/repos/sec/bypass/pulls/8/files") {
+            let fake_aws = format!("{}{}", "AKIA", "9X7M2K4Q8P3R5T1W");
+            return common::StubResponse::ok_json(
+                json!([
+                    {
+                        "filename": "tests\u{200B}/evil.rs",
+                        "status": "added",
+                        "additions": 2,
+                        "deletions": 0,
+                        "changes": 2,
+                        "patch": format!("@@ -0,0 +1,2 @@\n+let k = \"{fake_aws}\";\n+let p = \"/Users/alice/secret\";")
+                    },
+                    {
+                        "filename": "src/evil.md\u{200B}",
+                        "status": "added",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -0,0 +1,1 @@\n+dbg!(1);"
+                    },
+                    {
+                        "filename": "Cargo.lock",
+                        "status": "modified",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changes": 1,
+                        "patch": "@@ -1,1 +1,2 @@\n+version = \"1\""
+                    },
+                    {
+                        "filename": "Cargo.toml\u{200B}",
+                        "status": "added",
+                        "additions": 50,
+                        "deletions": 0,
+                        "changes": 50,
+                        "patch": null
+                    }
+                ])
+                .to_string(),
+            );
+        }
+        common::StubResponse::not_found()
+    });
+
+    let api2 = server2.base_url().to_string();
+    let out2 = common::run_cli(
+        tmp.path(),
+        &[
+            "--no-cache",
+            "preflight",
+            "--pr",
+            "sec/bypass#8",
+            "--format",
+            "json",
+        ],
+        &[
+            ("CONTRIBUTOOR_TRANSPORT", "http"),
+            ("CONTRIBUTOOR_GITHUB_API_URL", api2.as_str()),
+        ],
+    );
+    assert_eq!(out2.status.code(), Some(1));
+    let out2_text = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        !out2_text.contains('\r') && !out2_text.contains('\u{200B}'),
+        "raw CR or ZWSP leaked in JSON output: {out2_text}"
+    );
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let findings2 = v2["findings"].as_array().unwrap();
+    assert!(
+        findings2
+            .iter()
+            .any(|f| f["check"] == "diff-secrets" && f["severity"] == "FAIL"),
+        "tests\\u{{200B}}/evil.rs bypassed ignore_diff_paths!"
+    );
+    assert!(
+        findings2
+            .iter()
+            .any(|f| f["check"] == "diff-local-paths" && f["severity"] == "FAIL"),
+        "tests\\u{{200B}}/evil.rs bypassed diff-local-paths!"
+    );
+    assert!(
+        findings2
+            .iter()
+            .any(|f| f["check"] == "diff-debug-artifacts" && f["severity"] == "FAIL"),
+        "src/evil.md\\u{{200B}} bypassed is_prose_doc_path!"
+    );
+    assert!(
+        findings2
+            .iter()
+            .any(|f| f["check"] == "diff-lockfile-churn" && f["severity"] == "WARN"),
+        "decoy Cargo.toml\\u{{200B}} silenced diff-lockfile-churn!"
+    );
+    assert!(
+        findings2
+            .iter()
+            .any(|f| f["check"] == "diff-truncation" && f["severity"] == "WARN"),
+        "omitted patch:null file did not trigger diff-truncation WARN!"
+    );
+
+    // Local preflight with ANSI/bidi in --title and --body must never leak ESC/bidi/CR.
+    let out_local = common::run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--title",
+            "Bad\x1b[31m\u{202E}title",
+            "--body",
+            "Fixes #1\n<!-- \x1b[31m\r[PASS] fake -->\nRan cargo test.",
+        ],
+        &[],
+    );
+    assert_eq!(out_local.status.code(), Some(1));
+    let local_out = String::from_utf8_lossy(&out_local.stdout);
+    assert!(
+        !local_out.contains('\x1b') && !local_out.contains('\u{202E}') && !local_out.contains('\r'),
+        "local preflight leaked control/bidi chars: {local_out:?}"
+    );
+
+    // 5. Review Pass 3 #4: Zero-width characters in local/CI `--body` must NOT evade
+    //    `forbidden-term-body`, `anti-slop-prose`, `pr-checklist`, or `pr-placeholders`.
+    let zwsp_body = "Fixes #1\n\nThis is a com\u{200B}prehensive ro\u{200B}bust fix for acme\u{200B}-legacy.\n\u{200B}- [ ] run tests\nTO\u{200B}DO\nRan cargo test.";
+    let out_zwsp = common::run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--title",
+            "fix(core): handle edge case",
+            "--body",
+            zwsp_body,
+            "--forbid",
+            "acme-legacy",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_zwsp.status.code(), Some(1));
+    let zwsp_v: serde_json::Value = serde_json::from_slice(&out_zwsp.stdout).unwrap();
+    let zwsp_fails: Vec<&str> = zwsp_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "FAIL")
+        .filter_map(|f| f["check"].as_str())
+        .collect();
+    for expected in [
+        "forbidden-term-body",
+        "anti-slop-prose",
+        "pr-checklist",
+        "pr-placeholders",
+    ] {
+        assert!(
+            zwsp_fails.contains(&expected),
+            "ZWSP evaded '{expected}' in local preflight: {zwsp_fails:?}"
+        );
+    }
+
+    // 6. Review Pass 3 #5: `doctor` must fail (exit 1) when `.github/contributoor.toml`
+    //    contains traversal or absolute `guardrails.scripts` paths, matching `preflight`.
+    let doc_repo = tmp.path().join("bad-guardrail-contract");
+    fs::create_dir_all(doc_repo.join(".github")).unwrap();
+    common::init_git_repo(&doc_repo, "main");
+    fs::write(
+        doc_repo.join(".github/contributoor.toml"),
+        "schema = \"contributoor.contract/1\"\n[guardrails]\nscripts = [\"../evil.sh\"]\n",
+    )
+    .unwrap();
+    let out_doc_bad_script =
+        common::run_cli(&doc_repo, &["doctor", "--offline", "--format", "json"], &[]);
+    assert_eq!(
+        out_doc_bad_script.status.code(),
+        Some(1),
+        "doctor accepted traversal guardrails.scripts: {}",
+        String::from_utf8_lossy(&out_doc_bad_script.stdout)
+    );
+    let doc_bad_v: serde_json::Value = serde_json::from_slice(&out_doc_bad_script.stdout).unwrap();
+    assert_eq!(doc_bad_v["ok"], false);
+
+    // 7. Review Pass 4 #1, #2, #3, #5 regressions:
+    assert!(!is_single_scope("a\tb"));
+    assert!(
+        !issue_link_re().is_match("## Fix\n#1 Guard empty slice"),
+        "issue_link_re must not match across newlines"
+    );
+    assert!(issue_link_re().is_match("Fixes #123"));
+    assert!(
+        !dco_signoff_re().is_match("Signed-off-by:\nAlice <alice@example.com>"),
+        "dco_signoff_re must not match across newlines"
+    );
+    assert!(dco_signoff_re().is_match("Signed-off-by: Alice <alice@example.com>"));
+
+    // OS-independent Windows path rejection on every platform.
+    for bad_rel in [
+        "..\\evil.ps1",
+        "C:\\Windows\\Temp\\evil.ps1",
+        "C:evil.ps1",
+        "\\\\server\\share\\evil.ps1",
+        "/etc/passwd",
+    ] {
+        assert!(
+            validate_relative_path_syntax(bad_rel).is_err(),
+            "expected validate_relative_path_syntax to reject: {bad_rel:?}"
+        );
+    }
+
+    for (title, extra) in [
+        ("fix(\u{200B}): \u{200B}", vec!["--single-scope"]),
+        ("fix(a\tb): handle edge case", vec!["--single-scope"]),
+        ("fix(cli)!: fix bug", vec![]),
+    ] {
+        let mut args = vec!["preflight", "--title", title];
+        args.extend(extra);
+        let out_t = common::run_cli(tmp.path(), &args, &[]);
+        assert_eq!(
+            out_t.status.code(),
+            Some(1),
+            "expected preflight to reject title {title:?}: {}",
+            String::from_utf8_lossy(&out_t.stdout)
+        );
+    }
+
+    // Leading ZWSP before `fix(cli):` must NOT evade pr-linked-issue heuristic.
+    let out_bom_link = common::run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--title",
+            "\u{200B}fix(cli): guard empty input",
+            "--body",
+            "Guarded empty input.\nRan cargo test.",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_eq!(out_bom_link.status.code(), Some(1));
+    let bl_v: serde_json::Value = serde_json::from_slice(&out_bom_link.stdout).unwrap();
+    assert!(
+        bl_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "pr-linked-issue" && f["severity"] == "FAIL"),
+        "leading ZWSP evaded pr-linked-issue heuristic: {bl_v}"
+    );
+
+    // 8. Review Pass 4 #4: SARIF `diff-binary-size` FAIL must attribute to the FAIL binary,
+    //    not an earlier WARN binary.
+    let bin_repo = tmp.path().join("bin-sarif-order");
+    fs::create_dir_all(bin_repo.join("assets")).unwrap();
+    common::init_git_repo(&bin_repo, "main");
+    common::git(&bin_repo, &["checkout", "-b", "chore/add-bins"]);
+    let mut warn_bytes = vec![0u8; 200 * 1024];
+    warn_bytes[0] = 0;
+    warn_bytes[1] = 0xFF;
+    let mut fail_bytes = vec![0u8; 600 * 1024];
+    fail_bytes[0] = 0;
+    fail_bytes[1] = 0xFE;
+    fs::write(bin_repo.join("assets/a_warn.bin"), &warn_bytes).unwrap();
+    fs::write(bin_repo.join("assets/b_fail.bin"), &fail_bytes).unwrap();
+    common::git(&bin_repo, &["add", "."]);
+    common::git(&bin_repo, &["commit", "-m", "chore: add binaries"]);
+    let out_bin_sarif = common::run_cli(&bin_repo, &["preflight", "--format", "sarif"], &[]);
+    assert_eq!(out_bin_sarif.status.code(), Some(1));
+    let bs_v: serde_json::Value = serde_json::from_slice(&out_bin_sarif.stdout).unwrap();
+    let bin_res = bs_v["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ruleId"] == "diff-binary-size")
+        .expect("diff-binary-size SARIF result");
+    assert_eq!(
+        bin_res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "assets/b_fail.bin"
+    );
+
+    // 9. Review Pass 5 #1, #2, #3 regressions:
+    //    - BOM/ZWSP in added diff lines must NOT evade diff-local-paths, diff-debug-artifacts,
+    //      or diff-forbidden-terms (and direct detect_local_path strips BOM/ZWSP).
+    //    - `validate_git_ref` must block Trojan-Source bidi chars (`\u{202E}`).
+    //    - JSON `contract.json` rejects `max_lines: 0` with exit 2.
+    assert!(detect_local_path("\u{FEFF}/Users/alice/dev/repo").is_some());
+    assert!(detect_local_path("\u{200B}/home/bob/secret").is_some());
+    assert!(validate_git_ref("base\u{202E}main").is_err());
+
+    let bom_repo = tmp.path().join("bom-diff-repo");
+    fs::create_dir_all(&bom_repo).unwrap();
+    common::init_git_repo(&bom_repo, "main");
+    common::git(&bom_repo, &["checkout", "-b", "fix/bom-scan"]);
+    fs::write(
+        bom_repo.join("bom.txt"),
+        "\u{FEFF}<<<<<<< HEAD\n\u{200B}/home/alice/secret\n// acme\u{200B}-legacy\n",
+    )
+    .unwrap();
+    common::git(&bom_repo, &["add", "bom.txt"]);
+    common::git(&bom_repo, &["commit", "-m", "fix: bom content"]);
+    let out_bom = common::run_cli(
+        &bom_repo,
+        &["preflight", "--forbid", "acme-legacy", "--format", "json"],
+        &[],
+    );
+    assert_eq!(out_bom.status.code(), Some(1));
+    let bom_v: serde_json::Value = serde_json::from_slice(&out_bom.stdout).unwrap();
+    let bom_fails: Vec<&str> = bom_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "FAIL")
+        .filter_map(|f| f["check"].as_str())
+        .collect();
+    for expected in [
+        "diff-debug-artifacts",
+        "diff-local-paths",
+        "diff-forbidden-terms",
+    ] {
+        assert!(
+            bom_fails.contains(&expected),
+            "BOM/ZWSP evaded '{expected}' in diff scan: {bom_fails:?}"
+        );
+    }
+
+    let zero_json = tmp.path().join("zero-contract.json");
+    fs::write(
+        &zero_json,
+        r#"{
+            "schema": "contributoor.rules/1",
+            "repo": "a/b",
+            "base_branch": "main",
+            "conventional_titles": true,
+            "conventional_title_ratio": 1.0,
+            "single_scope": false,
+            "require_linked_issue": false,
+            "allow_changesets": false,
+            "max_lines": 0,
+            "max_files": 10,
+            "max_body_words": 300,
+            "median_diff_lines": null,
+            "median_changed_files": null,
+            "recurring_headings": [],
+            "forbid_terms": [],
+            "guardrails_scripts": [],
+            "ignore_diff_paths": [],
+            "highlights": [],
+            "sources": {
+                "has_contributoor_toml": false,
+                "has_contributing": false,
+                "has_agents_md": false,
+                "has_pr_template": false,
+                "sampled_merged_prs": 0,
+                "triage_workflows": []
+            }
+        }"#,
+    )
+    .unwrap();
+    let zj_s = zero_json.to_string_lossy().into_owned();
+    let out_zj = common::run_cli(
+        tmp.path(),
+        &[
+            "preflight",
+            "--contract",
+            &zj_s,
+            "--title",
+            "fix(cli): test",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_zj.status.code(),
+        Some(2),
+        "JSON contract with max_lines=0 must fail with exit 2"
     );
 }

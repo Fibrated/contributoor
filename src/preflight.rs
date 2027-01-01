@@ -1,7 +1,7 @@
 //! Deterministic local PR preflight gate (git hygiene, diff safety, anti-slop prose,
 //! and opt-in confined guardrail script execution).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,15 +10,54 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::brand::schema_id;
+use crate::brand::{REPO_CONTRACT_PATHS, schema_id};
 use crate::contract::{
-    LoadedLocalContract, conventional_title_re, is_single_scope, issue_link_re, load_local_contract,
+    LoadedLocalContract, RuleLevel, conventional_title_re, dco_signoff_re, is_single_scope,
+    issue_link_re, load_contract_from_toml_str, load_local_contract,
 };
 use crate::error::AppError;
+use crate::github::{GitHubClient, GitHubTransport};
 use crate::sanitize::{
-    resolve_confined_path, strip_windows_verbatim, validate_relative_path_syntax,
+    is_dangerous_invisible, resolve_confined_path, sanitize_inline, strip_invisible,
+    strip_windows_verbatim, validate_relative_path_syntax,
 };
+use crate::target::TargetSpec;
+
+const PR_PREFLIGHT_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      number
+      title
+      body
+      state
+      isDraft
+      url
+      baseRefName
+      headRefName
+      additions
+      deletions
+      changedFiles
+      commits(first: 100) {
+        totalCount
+        nodes {
+          commit {
+            abbreviatedOid
+            messageHeadline
+            messageBody
+            parents(first: 2) {
+              totalCount
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
 
 const BINARY_WARN_BYTES: u64 = 100 * 1024;
 const BINARY_FAIL_BYTES: u64 = 512 * 1024;
@@ -83,10 +122,16 @@ pub struct PreflightReport {
     pub passed: bool,
     pub strict: bool,
     pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pr: Option<String>,
     pub base_ref: Option<String>,
     pub contract_source: String,
     pub counts: PreflightCounts,
     pub findings: Vec<PreflightFinding>,
+    #[serde(skip)]
+    pub primary_file: Option<String>,
+    #[serde(skip)]
+    pub check_locations: BTreeMap<String, String>,
 }
 
 impl PreflightReport {
@@ -94,6 +139,7 @@ impl PreflightReport {
         findings: Vec<PreflightFinding>,
         strict: bool,
         repo_root: Option<String>,
+        target_pr: Option<String>,
         base_ref: Option<String>,
         contract_source: String,
     ) -> Self {
@@ -121,11 +167,24 @@ impl PreflightReport {
             passed,
             strict,
             repo_root,
+            target_pr,
             base_ref,
             contract_source,
             counts: PreflightCounts { pass, warn, fail },
             findings,
+            primary_file: None,
+            check_locations: BTreeMap::new(),
         }
+    }
+
+    pub fn with_locations(
+        mut self,
+        primary_file: Option<String>,
+        check_locations: BTreeMap<String, String>,
+    ) -> Self {
+        self.primary_file = primary_file;
+        self.check_locations = check_locations;
+        self
     }
 }
 
@@ -138,6 +197,8 @@ pub struct PreflightRequest {
     pub body: Option<String>,
     pub require_issue: Option<bool>,
     pub single_scope: Option<bool>,
+    pub check_commits: Option<bool>,
+    pub require_dco: Option<bool>,
     pub allow_long: bool,
     pub allow_changesets: Option<bool>,
     pub allow_detached: bool,
@@ -149,6 +210,14 @@ pub struct PreflightRequest {
     pub run_guardrails: bool,
     pub guardrails_timeout_secs: u64,
     pub strict: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CommitInfo {
+    short_sha: String,
+    subject: String,
+    body: String,
+    is_merge: bool,
 }
 
 pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError> {
@@ -185,6 +254,8 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
     let single_scope = req.single_scope.unwrap_or(contract.single_scope);
     let allow_changesets = req.allow_changesets.unwrap_or(contract.allow_changesets);
     let require_issue = req.require_issue.or(contract.require_linked_issue);
+    let check_commits = req.check_commits.unwrap_or(contract.check_commits);
+    let require_dco = req.require_dco.unwrap_or(contract.require_dco);
     let conventional_titles = contract.conventional_titles;
 
     let mut forbid_terms = contract.forbid_terms.clone();
@@ -196,9 +267,11 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
 
     let mut findings = Vec::new();
     let mut used_base_ref = None;
+    let mut primary_file = None;
+    let mut check_locations = BTreeMap::new();
 
     if let Some((ref root, ref branch)) = resolved_git {
-        let (base_ref, git_findings) = check_git_repo(
+        let git_out = check_git_repo(
             root,
             branch,
             req.base_ref.as_deref(),
@@ -212,12 +285,18 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
                 max_lines,
                 max_files,
                 check_identity: req.check_identity,
+                check_commits,
+                require_dco,
+                conventional_titles,
+                single_scope,
                 run_guardrails: req.run_guardrails,
                 guardrails_timeout_secs: req.guardrails_timeout_secs.clamp(5, 3600),
             },
         )?;
-        used_base_ref = Some(base_ref);
-        findings.extend(git_findings);
+        used_base_ref = Some(git_out.base_ref);
+        primary_file = git_out.primary_file;
+        check_locations = git_out.check_locations;
+        findings.extend(git_out.findings);
     }
 
     if let Some(ref title) = req.title {
@@ -237,18 +316,718 @@ pub fn run_preflight(req: &PreflightRequest) -> Result<PreflightReport, AppError
 
     if findings.is_empty() {
         return Err(AppError::Usage(
-            "Nothing to check; run inside a git repository or pass --repo, --title, or --body-file."
+            "Nothing to check; run inside a git repository or pass --repo, --pr, --title, or --body-file."
                 .into(),
         ));
     }
+
+    let findings = apply_rule_overrides(findings, &contract.rule_overrides);
 
     Ok(PreflightReport::new(
         findings,
         req.strict,
         resolved_git.map(|(p, _)| p.display().to_string()),
+        None,
         used_base_ref,
         contract.source,
-    ))
+    )
+    .with_locations(primary_file, check_locations))
+}
+
+/// Strictly read-only remote pull request audit using `GitHubTransport`.
+/// Loads `.github/contributoor.toml` from the PR's base branch (never PR head).
+pub fn run_pr_preflight(
+    client: &GitHubClient,
+    pr_spec: &TargetSpec,
+    req: &PreflightRequest,
+) -> Result<PreflightReport, AppError> {
+    let pr_number = pr_spec.issue.ok_or_else(|| {
+        AppError::Usage(
+            "Pass a pull request reference like owner/repo#123 or https://github.com/owner/repo/pull/123."
+                .into(),
+        )
+    })?;
+
+    let raw = client.graphql_query(
+        PR_PREFLIGHT_QUERY,
+        &json!({
+            "owner": pr_spec.owner,
+            "name": pr_spec.name,
+            "number": pr_number,
+        }),
+    )?;
+
+    let repo_node = raw
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .filter(|r| !r.is_null())
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Repository '{}' was not found or is not accessible.",
+                pr_spec.full_name()
+            ))
+        })?;
+
+    let pr = repo_node
+        .get("pullRequest")
+        .filter(|p| !p.is_null())
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Pull request #{pr_number} was not found in '{}'.",
+                pr_spec.full_name()
+            ))
+        })?;
+
+    let full_name = repo_node
+        .get("nameWithOwner")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_inline(s).text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| pr_spec.full_name());
+
+    let raw_base_ref = pr
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    let clean_base_ref = sanitize_inline(raw_base_ref).text;
+    let pr_state = sanitize_inline(pr.get("state").and_then(Value::as_str).unwrap_or("OPEN")).text;
+
+    // Load contract from explicit local path or trusted PR base branch (never PR head).
+    let contract = if let Some(ref explicit_contract) = req.contract_path {
+        load_local_contract(Path::new("."), Some(explicit_contract.as_path()))?
+    } else {
+        load_remote_base_contract(client, pr_spec, &full_name, raw_base_ref, &clean_base_ref)?
+    };
+
+    let max_lines = req.max_lines.unwrap_or(contract.max_lines);
+    let max_files = req.max_files.unwrap_or(contract.max_files);
+    let max_body_words = req.max_body_words.unwrap_or(contract.max_body_words);
+    let single_scope = req.single_scope.unwrap_or(contract.single_scope);
+    let allow_changesets = req.allow_changesets.unwrap_or(contract.allow_changesets);
+    let require_issue = req.require_issue.or(contract.require_linked_issue);
+    let check_commits = req.check_commits.unwrap_or(contract.check_commits);
+    let require_dco = req.require_dco.unwrap_or(contract.require_dco);
+    let conventional_titles = contract.conventional_titles;
+
+    let mut forbid_terms = contract.forbid_terms.clone();
+    for term in &req.forbid_terms {
+        if !forbid_terms.iter().any(|t| t.eq_ignore_ascii_case(term)) {
+            forbid_terms.push(term.clone());
+        }
+    }
+
+    let mut findings = Vec::new();
+
+    // 1. Parse PR commits (merge check, commit messages, DCO).
+    let commits_obj = pr.get("commits");
+    let total_commits = commits_obj
+        .and_then(|c| c.get("totalCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let commit_nodes = commits_obj
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut commits = Vec::with_capacity(commit_nodes.len());
+    let mut merge_count = 0usize;
+    for node in &commit_nodes {
+        let Some(c) = node.get("commit") else {
+            continue;
+        };
+        let short_sha = sanitize_inline(
+            c.get("abbreviatedOid")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .text;
+        let subject = sanitize_inline(
+            c.get("messageHeadline")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+        .text;
+        let body = strip_invisible(c.get("messageBody").and_then(Value::as_str).unwrap_or("")).text;
+        let parent_count = c
+            .get("parents")
+            .and_then(|p| p.get("totalCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let is_merge = parent_count >= 2;
+        if is_merge {
+            merge_count += 1;
+        }
+        commits.push(CommitInfo {
+            short_sha,
+            subject,
+            body,
+            is_merge,
+        });
+    }
+
+    let partial_commits = total_commits > commits.len();
+
+    if total_commits == 0 {
+        findings.push(PreflightFinding {
+            check: "git-commits".into(),
+            severity: Severity::Fail,
+            message: format!("Pull request #{pr_number} has no commits."),
+            details: Vec::new(),
+        });
+    } else if merge_count > 0 {
+        findings.push(PreflightFinding {
+            check: "git-rebase".into(),
+            severity: Severity::Fail,
+            message: format!(
+                "Found {merge_count} merge commit(s) in PR #{pr_number}. Rebase cleanly on `{clean_base_ref}`."
+            ),
+            details: Vec::new(),
+        });
+    } else {
+        let suffix = if partial_commits {
+            format!(" (inspected first {} of {total_commits})", commits.len())
+        } else {
+            String::new()
+        };
+        findings.push(PreflightFinding {
+            check: "git-rebase".into(),
+            severity: Severity::Pass,
+            message: format!(
+                "{} clean non-merge commit(s) targeting `{clean_base_ref}`{suffix}.",
+                commits.len()
+            ),
+            details: Vec::new(),
+        });
+    }
+
+    if partial_commits {
+        findings.push(PreflightFinding {
+            check: "git-commits-truncation".into(),
+            severity: Severity::Warn,
+            message: format!(
+                "Partial remote commit coverage (inspected first {} of {total_commits} commit(s)); run local preflight to audit all commits.",
+                commits.len()
+            ),
+            details: Vec::new(),
+        });
+    }
+
+    if !commits.is_empty() {
+        findings.extend(check_commit_hygiene(
+            &commits,
+            check_commits,
+            require_dco,
+            conventional_titles,
+            single_scope,
+            partial_commits,
+        ));
+    }
+
+    // 2. Fetch changed files & patches via read-only REST GET (up to 300 files).
+    // Retain raw filenames for rule matching (ignore_diff_paths, prose-doc exemption,
+    // .changeset/, lockfiles) and use sanitized display names exclusively for output.
+    struct RemoteChangedFile {
+        raw_name: String,
+        display_name: String,
+        status: String,
+        changes: u64,
+        patch: Option<String>,
+    }
+
+    let mut files = Vec::new();
+    for page in 1..=3u32 {
+        let endpoint = format!(
+            "repos/{}/{}/pulls/{pr_number}/files?per_page=100&page={page}",
+            pr_spec.owner, pr_spec.name
+        );
+        let page_val = client.get_json(&endpoint)?;
+        let Some(arr) = page_val.as_array() else {
+            return Err(AppError::GitHub(format!(
+                "Unexpected response format from GitHub files endpoint for {full_name}#{pr_number}."
+            )));
+        };
+        for item in arr {
+            let raw_name = item.get("filename").and_then(Value::as_str).unwrap_or("");
+            if raw_name.is_empty() {
+                continue;
+            }
+            let cleaned = sanitize_inline(raw_name).text;
+            let display_name = if cleaned.is_empty() {
+                "<unprintable-path>".to_string()
+            } else {
+                cleaned
+            };
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("modified")
+                .to_string();
+            let additions = item.get("additions").and_then(Value::as_u64).unwrap_or(0);
+            let deletions = item.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+            let changes = item
+                .get("changes")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| additions.saturating_add(deletions));
+            let patch = item.get("patch").and_then(Value::as_str).map(String::from);
+            files.push(RemoteChangedFile {
+                raw_name: raw_name.to_string(),
+                display_name,
+                status,
+                changes,
+                patch,
+            });
+        }
+        if arr.len() < 100 {
+            break;
+        }
+    }
+
+    let raw_changed_files: Vec<String> = files.iter().map(|f| f.raw_name.clone()).collect();
+    let display_changed_files: Vec<String> = files.iter().map(|f| f.display_name.clone()).collect();
+    let primary_file = display_changed_files.first().cloned();
+    let mut check_locations: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref first) = primary_file {
+        check_locations.insert("diff-scope".into(), first.clone());
+    }
+
+    let added_total = pr.get("additions").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let deleted_total = pr.get("deletions").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let total_files = pr
+        .get("changedFiles")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(files.len());
+    let total_lines = added_total.saturating_add(deleted_total);
+
+    if total_files > max_files || total_lines > max_lines {
+        findings.push(PreflightFinding {
+            check: "diff-scope".into(),
+            severity: Severity::Warn,
+            message: format!(
+                "Large diff (+{added_total}/-{deleted_total} across {total_files} file(s); thresholds: <= {max_lines} lines, <= {max_files} files)."
+            ),
+            details: display_changed_files.iter().take(12).cloned().collect(),
+        });
+    } else {
+        findings.push(PreflightFinding {
+            check: "diff-scope".into(),
+            severity: Severity::Pass,
+            message: format!(
+                "Focused diff: +{added_total}/-{deleted_total} across {total_files} file(s)."
+            ),
+            details: Vec::new(),
+        });
+    }
+
+    if !allow_changesets {
+        let changesets: Vec<String> = files
+            .iter()
+            .filter(|f| f.raw_name.starts_with(".changeset/"))
+            .map(|f| f.display_name.clone())
+            .collect();
+        if !changesets.is_empty() {
+            check_locations.insert("no-changesets".into(), changesets[0].clone());
+            findings.push(PreflightFinding {
+                check: "no-changesets".into(),
+                severity: Severity::Fail,
+                message: "Unexpected `.changeset/` file(s) added.".into(),
+                details: changesets,
+            });
+        }
+    }
+
+    if let Some(lock_finding) = check_lockfile_churn(&raw_changed_files) {
+        if let Some(first_lock) = lock_finding.details.first() {
+            check_locations.insert("diff-lockfile-churn".into(), first_lock.clone());
+        }
+        findings.push(lock_finding);
+    }
+
+    let forbid_regexes: Vec<(String, Regex)> = forbid_terms
+        .iter()
+        .filter_map(|t| compile_forbid_regex(t).map(|r| (t.trim().to_string(), r)))
+        .collect();
+
+    let mut debug_hits = Vec::new();
+    let mut secret_hits = Vec::new();
+    let mut local_path_hits = Vec::new();
+    let mut forbid_hits = Vec::new();
+    let mut omitted_patch_files = Vec::new();
+
+    for file in &files {
+        if is_ignored_path(&file.raw_name, &contract.ignore_diff_paths) {
+            continue;
+        }
+        let Some(ref patch) = file.patch else {
+            if file.status != "removed" && (file.changes > 0 || file.status != "renamed") {
+                check_locations
+                    .entry("diff-truncation".into())
+                    .or_insert_with(|| file.display_name.clone());
+                omitted_patch_files.push(format!("{} ({})", file.display_name, file.status));
+            }
+            continue;
+        };
+        let mut in_hunk = false;
+        for line in patch.lines() {
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+                continue;
+            }
+            if !in_hunk {
+                continue;
+            }
+            let Some(added) = line.strip_prefix('+') else {
+                continue;
+            };
+            let stripped = strip_invisible(added).text;
+            let clean_preview = sanitize_inline(&stripped).text;
+            if let Some(label) = detect_debug_artifact(&file.raw_name, &stripped) {
+                check_locations
+                    .entry("diff-debug-artifacts".into())
+                    .or_insert_with(|| file.display_name.clone());
+                debug_hits.push(format!(
+                    "{}: {label} -> {}",
+                    file.display_name,
+                    truncate_chars(&clean_preview, 80)
+                ));
+            }
+            if let Some((kind, redacted)) = detect_secret(&stripped) {
+                check_locations
+                    .entry("diff-secrets".into())
+                    .or_insert_with(|| file.display_name.clone());
+                secret_hits.push(format!("{}: {kind} ({redacted})", file.display_name));
+            }
+            if let Some(leaked) = detect_local_path(&stripped) {
+                check_locations
+                    .entry("diff-local-paths".into())
+                    .or_insert_with(|| file.display_name.clone());
+                local_path_hits.push(format!(
+                    "{}: {}",
+                    file.display_name,
+                    sanitize_inline(&leaked).text
+                ));
+            }
+            for (term, re) in &forbid_regexes {
+                if re.is_match(&stripped) {
+                    check_locations
+                        .entry("diff-forbidden-terms".into())
+                        .or_insert_with(|| file.display_name.clone());
+                    forbid_hits.push(format!(
+                        "{}: forbidden `{}` -> {}",
+                        file.display_name,
+                        sanitize_inline(term).text,
+                        truncate_chars(&clean_preview, 80)
+                    ));
+                }
+            }
+        }
+    }
+
+    if total_files > files.len() || !omitted_patch_files.is_empty() {
+        let mut parts = Vec::new();
+        if total_files > files.len() {
+            parts.push(format!(
+                "inspected first {} of {total_files} changed file(s)",
+                files.len()
+            ));
+        }
+        if !omitted_patch_files.is_empty() {
+            parts.push(format!(
+                "{} file(s) had no patch returned by GitHub API (binary or oversized diff)",
+                omitted_patch_files.len()
+            ));
+        }
+        findings.push(PreflightFinding {
+            check: "diff-truncation".into(),
+            severity: Severity::Warn,
+            message: format!(
+                "Partial remote diff coverage ({}); run local preflight to audit all files.",
+                parts.join("; ")
+            ),
+            details: omitted_patch_files.into_iter().take(10).collect(),
+        });
+    }
+
+    findings.extend(finalize_diff_scan_findings(
+        debug_hits,
+        secret_hits,
+        local_path_hits,
+        forbid_hits,
+    ));
+
+    // 3. Title & body checks (CLI overrides PR metadata when supplied).
+    let raw_pr_title = pr.get("title").and_then(Value::as_str).unwrap_or("");
+    let effective_title = match req.title {
+        Some(ref t) => t.clone(),
+        None => sanitize_inline(raw_pr_title).text,
+    };
+    findings.extend(check_title(
+        &effective_title,
+        conventional_titles,
+        single_scope,
+    ));
+
+    let raw_pr_body = pr.get("body").and_then(Value::as_str).unwrap_or("");
+    let effective_body = match req.body {
+        Some(ref b) => b.clone(),
+        None => strip_invisible(raw_pr_body).text,
+    };
+    findings.extend(check_body(
+        &effective_body,
+        Some(&effective_title),
+        require_issue,
+        req.allow_long,
+        max_body_words,
+        &forbid_terms,
+    ));
+
+    let findings = apply_rule_overrides(findings, &contract.rule_overrides);
+
+    Ok(PreflightReport::new(
+        findings,
+        req.strict,
+        None,
+        Some(format!("{full_name}#{pr_number} ({pr_state})")),
+        Some(clean_base_ref),
+        contract.source,
+    )
+    .with_locations(primary_file, check_locations))
+}
+
+fn load_remote_base_contract(
+    client: &GitHubClient,
+    pr_spec: &TargetSpec,
+    full_name: &str,
+    raw_base_ref: &str,
+    clean_base_ref: &str,
+) -> Result<LoadedLocalContract, AppError> {
+    for rel in REPO_CONTRACT_PATHS {
+        if let Some(raw_toml) =
+            client.fetch_file_text(&pr_spec.owner, &pr_spec.name, rel, Some(raw_base_ref))?
+        {
+            let source = format!("{full_name}@{clean_base_ref}:{rel}");
+            return load_contract_from_toml_str(&source, &raw_toml);
+        }
+    }
+    Ok(LoadedLocalContract::default())
+}
+
+fn apply_rule_overrides(
+    findings: Vec<PreflightFinding>,
+    overrides: &BTreeMap<String, RuleLevel>,
+) -> Vec<PreflightFinding> {
+    if overrides.is_empty() {
+        return findings;
+    }
+    let mut out = Vec::with_capacity(findings.len());
+    for mut f in findings {
+        match overrides.get(&f.check) {
+            Some(RuleLevel::Off) => continue,
+            Some(RuleLevel::Warn) => {
+                if f.severity == Severity::Fail {
+                    f.severity = Severity::Warn;
+                }
+                out.push(f);
+            }
+            Some(RuleLevel::Fail) => {
+                if f.severity == Severity::Warn {
+                    f.severity = Severity::Fail;
+                }
+                out.push(f);
+            }
+            None => out.push(f),
+        }
+    }
+    out
+}
+
+fn check_commit_hygiene(
+    commits: &[CommitInfo],
+    check_commits: bool,
+    require_dco: bool,
+    conventional_titles: bool,
+    single_scope: bool,
+    partial_coverage: bool,
+) -> Vec<PreflightFinding> {
+    let mut findings = Vec::new();
+    let scope_word = if partial_coverage {
+        "inspected commit"
+    } else {
+        "commit"
+    };
+
+    if check_commits {
+        let non_merge: Vec<&CommitInfo> = commits.iter().filter(|c| !c.is_merge).collect();
+        if !non_merge.is_empty() {
+            let mut bad = Vec::new();
+            for c in &non_merge {
+                let clean_subj = strip_invisible(&c.subject).text;
+                let subj = clean_subj.trim();
+                let mut reason = None;
+                if subj.is_empty() || vague_title_re().is_match(subj) {
+                    reason = Some("vague or empty subject");
+                } else if conventional_titles {
+                    if let Some(caps) = conventional_title_re().captures(subj) {
+                        if single_scope
+                            && let Some(scope_m) = caps.get(3)
+                            && !is_single_scope(scope_m.as_str())
+                        {
+                            reason = Some("multiple scopes");
+                        }
+                    } else {
+                        reason = Some("not conventional `type(scope): summary`");
+                    }
+                }
+                if let Some(why) = reason {
+                    bad.push(format!(
+                        "{}: {} ({why})",
+                        sanitize_inline(&c.short_sha).text,
+                        truncate_chars(&sanitize_inline(subj).text, 72)
+                    ));
+                }
+            }
+
+            if bad.is_empty() {
+                findings.push(PreflightFinding {
+                    check: "git-commit-messages".into(),
+                    severity: Severity::Pass,
+                    message: format!(
+                        "All {} {scope_word} subject(s) match the repository title convention.",
+                        non_merge.len()
+                    ),
+                    details: Vec::new(),
+                });
+            } else {
+                findings.push(PreflightFinding {
+                    check: "git-commit-messages".into(),
+                    severity: Severity::Fail,
+                    message: format!(
+                        "Found {} commit(s) with non-conforming subject lines.",
+                        bad.len()
+                    ),
+                    details: bad.into_iter().take(8).collect(),
+                });
+            }
+        }
+    }
+
+    if require_dco {
+        let mut missing = Vec::new();
+        for c in commits {
+            let clean_body = strip_invisible(&c.body).text;
+            if !dco_signoff_re().is_match(&clean_body) {
+                missing.push(format!(
+                    "{}: {}",
+                    sanitize_inline(&c.short_sha).text,
+                    truncate_chars(&sanitize_inline(&c.subject).text, 72)
+                ));
+            }
+        }
+        if missing.is_empty() {
+            findings.push(PreflightFinding {
+                check: "git-dco".into(),
+                severity: Severity::Pass,
+                message: format!(
+                    "All {} {scope_word}(s) include a DCO `Signed-off-by:` trailer.",
+                    commits.len()
+                ),
+                details: Vec::new(),
+            });
+        } else {
+            findings.push(PreflightFinding {
+                check: "git-dco".into(),
+                severity: Severity::Fail,
+                message: format!(
+                    "Missing `Signed-off-by:` DCO trailer on {} commit(s). Re-sign with `git commit --amend -s` or `git rebase --signoff`.",
+                    missing.len()
+                ),
+                details: missing.into_iter().take(8).collect(),
+            });
+        }
+    }
+
+    findings
+}
+
+fn finalize_diff_scan_findings(
+    debug_hits: Vec<String>,
+    secret_hits: Vec<String>,
+    local_path_hits: Vec<String>,
+    forbid_hits: Vec<String>,
+) -> Vec<PreflightFinding> {
+    let mut findings = Vec::new();
+
+    if debug_hits.is_empty() {
+        findings.push(PreflightFinding {
+            check: "diff-debug-artifacts".into(),
+            severity: Severity::Pass,
+            message: "No stray debug prints or conflict markers in diff.".into(),
+            details: Vec::new(),
+        });
+    } else {
+        findings.push(PreflightFinding {
+            check: "diff-debug-artifacts".into(),
+            severity: Severity::Fail,
+            message: format!(
+                "Detected {} stray debug statement(s) or merge conflict marker(s) in added lines.",
+                debug_hits.len()
+            ),
+            details: debug_hits.into_iter().take(10).collect(),
+        });
+    }
+
+    if secret_hits.is_empty() {
+        findings.push(PreflightFinding {
+            check: "diff-secrets".into(),
+            severity: Severity::Pass,
+            message: "No high-confidence secrets or private keys in diff.".into(),
+            details: Vec::new(),
+        });
+    } else {
+        findings.push(PreflightFinding {
+            check: "diff-secrets".into(),
+            severity: Severity::Fail,
+            message: format!(
+                "Detected {} potential secret(s) or private key(s) in added lines.",
+                secret_hits.len()
+            ),
+            details: secret_hits.into_iter().take(10).collect(),
+        });
+    }
+
+    if local_path_hits.is_empty() {
+        findings.push(PreflightFinding {
+            check: "diff-local-paths".into(),
+            severity: Severity::Pass,
+            message: "No leaked local filesystem paths in diff.".into(),
+            details: Vec::new(),
+        });
+    } else {
+        findings.push(PreflightFinding {
+            check: "diff-local-paths".into(),
+            severity: Severity::Fail,
+            message: format!(
+                "Detected {} leaked local user path(s) in added lines.",
+                local_path_hits.len()
+            ),
+            details: local_path_hits.into_iter().take(10).collect(),
+        });
+    }
+
+    if !forbid_hits.is_empty() {
+        findings.push(PreflightFinding {
+            check: "diff-forbidden-terms".into(),
+            severity: Severity::Fail,
+            message: format!(
+                "Detected {} forbidden repo term(s) in added lines.",
+                forbid_hits.len()
+            ),
+            details: forbid_hits.into_iter().take(10).collect(),
+        });
+    }
+
+    findings
 }
 
 struct GitCheckOptions<'a> {
@@ -260,6 +1039,10 @@ struct GitCheckOptions<'a> {
     max_lines: usize,
     max_files: usize,
     check_identity: bool,
+    check_commits: bool,
+    require_dco: bool,
+    conventional_titles: bool,
+    single_scope: bool,
     run_guardrails: bool,
     guardrails_timeout_secs: u64,
 }
@@ -347,10 +1130,13 @@ pub fn validate_git_ref(raw: &str) -> Result<String, AppError> {
     if trimmed.contains("..")
         || trimmed.contains("@{")
         || trimmed.contains('\\')
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_dangerous_invisible(c))
     {
         return Err(AppError::Security(format!(
-            "Refused unsafe git ref '{trimmed}'."
+            "Refused unsafe git ref '{}'.",
+            sanitize_inline(trimmed).text
         )));
     }
     Ok(trimmed.to_string())
@@ -416,11 +1202,15 @@ fn resolve_base_ref(
         candidates.push(valid);
     }
 
-    if let Some(uh) = upstream_head {
-        candidates.push(uh);
+    if let Some(uh) = upstream_head
+        && let Ok(valid) = validate_git_ref(&uh)
+    {
+        candidates.push(valid);
     }
-    if let Some(oh) = origin_head {
-        candidates.push(oh);
+    if let Some(oh) = origin_head
+        && let Ok(valid) = validate_git_ref(&oh)
+    {
+        candidates.push(valid);
     }
 
     for fallback in [
@@ -456,17 +1246,26 @@ fn resolve_base_ref(
     )))
 }
 
+struct GitCheckOutput {
+    base_ref: String,
+    findings: Vec<PreflightFinding>,
+    primary_file: Option<String>,
+    check_locations: BTreeMap<String, String>,
+}
+
 fn check_git_repo(
     repo_root: &Path,
     branch: &str,
     explicit_base: Option<&str>,
     contract_base: Option<&str>,
     opts: &GitCheckOptions<'_>,
-) -> Result<(String, Vec<PreflightFinding>), AppError> {
+) -> Result<GitCheckOutput, AppError> {
     let mut findings = Vec::new();
+    let mut check_locations: BTreeMap<String, String> = BTreeMap::new();
 
     // 1. Base ref resolution
     let base_ref = resolve_base_ref(repo_root, explicit_base, contract_base, branch)?;
+    let safe_base_ref = sanitize_inline(&base_ref).text;
     let range_two_dot = format!("{base_ref}..HEAD");
     let range_three_dot = format!("{base_ref}...HEAD");
 
@@ -487,6 +1286,7 @@ fn check_git_repo(
         || is_configured_base(&base_ref)
         || contract_base.is_some_and(is_configured_base);
 
+    let safe_branch = sanitize_inline(branch).text;
     if branch == "HEAD" && opts.allow_detached {
         findings.push(PreflightFinding {
             check: "git-branch".into(),
@@ -498,14 +1298,16 @@ fn check_git_repo(
         findings.push(PreflightFinding {
             check: "git-branch".into(),
             severity: Severity::Fail,
-            message: format!("Currently on `{branch}`. Open PRs from a dedicated topic branch."),
+            message: format!(
+                "Currently on `{safe_branch}`. Open PRs from a dedicated topic branch."
+            ),
             details: Vec::new(),
         });
     } else {
         findings.push(PreflightFinding {
             check: "git-branch".into(),
             severity: Severity::Pass,
-            message: format!("On topic branch `{branch}`."),
+            message: format!("On topic branch `{safe_branch}`."),
             details: Vec::new(),
         });
     }
@@ -520,7 +1322,8 @@ fn check_git_repo(
                     "-c",
                     "log.showSignature=false",
                     "log",
-                    "--format=%P%x09%ae",
+                    "-z",
+                    "--format=%h%n%P%n%ae%n%s%n%b",
                     &range_two_dot,
                     "--",
                 ],
@@ -592,7 +1395,7 @@ fn check_git_repo(
         .stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(String::from)
+        .map(|l| sanitize_inline(l).text)
         .collect();
     if dirty.is_empty() {
         findings.push(PreflightFinding {
@@ -613,33 +1416,52 @@ fn check_git_repo(
         });
     }
 
-    // Commits ahead, merge commits, and commit author emails from single `git log`.
+    // Commits ahead, merge commits, commit metadata, and author emails from single `git log -z`.
     let mut commit_count = 0usize;
     let mut merge_count = 0usize;
     let mut commit_emails = BTreeSet::new();
-    for line in log_out.stdout.lines() {
-        if line.is_empty() {
+    let mut commits = Vec::new();
+    for record in log_out.stdout.split('\0') {
+        if record.is_empty() {
             continue;
         }
+        let mut fields = record.splitn(5, '\n');
+        let short_sha = fields.next().unwrap_or("").trim().to_string();
+        let parents = fields.next().unwrap_or("").trim();
+        let email = fields.next().unwrap_or("").trim();
+        let subject = fields.next().unwrap_or("").trim().to_string();
+        let body = fields.next().unwrap_or("").to_string();
+
         commit_count += 1;
-        let (parents, email) = line.split_once('\t').unwrap_or((line, ""));
-        if parents.split_whitespace().count() >= 2 {
+        let is_merge = parents.split_whitespace().count() >= 2;
+        if is_merge {
             merge_count += 1;
         }
-        let clean_email = email.trim().to_ascii_lowercase();
+        let clean_email = email.to_ascii_lowercase();
         if !clean_email.is_empty() {
             commit_emails.insert(clean_email);
         }
+        commits.push(CommitInfo {
+            short_sha,
+            subject,
+            body,
+            is_merge,
+        });
     }
 
     if commit_count == 0 {
         findings.push(PreflightFinding {
             check: "git-commits".into(),
             severity: Severity::Fail,
-            message: format!("No commits ahead of `{base_ref}`."),
+            message: format!("No commits ahead of `{safe_base_ref}`."),
             details: Vec::new(),
         });
-        return Ok((base_ref, findings));
+        return Ok(GitCheckOutput {
+            base_ref: safe_base_ref,
+            findings,
+            primary_file: None,
+            check_locations,
+        });
     }
 
     if merge_count > 0 {
@@ -647,7 +1469,7 @@ fn check_git_repo(
             check: "git-rebase".into(),
             severity: Severity::Fail,
             message: format!(
-                "Found {merge_count} merge commit(s) between `{base_ref}` and HEAD. Rebase cleanly instead."
+                "Found {merge_count} merge commit(s) between `{safe_base_ref}` and HEAD. Rebase cleanly instead."
             ),
             details: Vec::new(),
         });
@@ -655,10 +1477,22 @@ fn check_git_repo(
         findings.push(PreflightFinding {
             check: "git-rebase".into(),
             severity: Severity::Pass,
-            message: format!("{commit_count} clean non-merge commit(s) ahead of `{base_ref}`."),
+            message: format!(
+                "{commit_count} clean non-merge commit(s) ahead of `{safe_base_ref}`."
+            ),
             details: Vec::new(),
         });
     }
+
+    // Optional commit subject & DCO checks (reusing the same single git log call)
+    findings.extend(check_commit_hygiene(
+        &commits,
+        opts.check_commits,
+        opts.require_dco,
+        opts.conventional_titles,
+        opts.single_scope,
+        false,
+    ));
 
     // Optional git identity check
     if let Some(id_res) = identity_cfg_res {
@@ -751,26 +1585,57 @@ fn check_git_repo(
             continue;
         }
 
-        if let Some(label) = detect_debug_artifact(&current_file, added) {
+        let display_file = {
+            let clean = sanitize_inline(&current_file).text;
+            if clean.is_empty() {
+                "<unprintable-path>".to_string()
+            } else {
+                clean
+            }
+        };
+        let stripped = strip_invisible(added).text;
+        let clean_preview = sanitize_inline(&stripped).text;
+        if let Some(label) = detect_debug_artifact(&current_file, &stripped) {
+            check_locations
+                .entry("diff-debug-artifacts".into())
+                .or_insert_with(|| display_file.clone());
             debug_hits.push(format!(
-                "{current_file}: {label} -> {}",
-                truncate_chars(added.trim(), 80)
+                "{display_file}: {label} -> {}",
+                truncate_chars(&clean_preview, 80)
             ));
         }
-        if let Some((kind, redacted)) = detect_secret(added) {
-            secret_hits.push(format!("{current_file}: {kind} ({redacted})"));
+        if let Some((kind, redacted)) = detect_secret(&stripped) {
+            check_locations
+                .entry("diff-secrets".into())
+                .or_insert_with(|| display_file.clone());
+            secret_hits.push(format!("{display_file}: {kind} ({redacted})"));
         }
-        if let Some(leaked) = detect_local_path(added) {
-            local_path_hits.push(format!("{current_file}: {leaked}"));
+        if let Some(leaked) = detect_local_path(&stripped) {
+            check_locations
+                .entry("diff-local-paths".into())
+                .or_insert_with(|| display_file.clone());
+            local_path_hits.push(format!("{display_file}: {}", sanitize_inline(&leaked).text));
         }
         for (term, re) in &forbid_regexes {
-            if re.is_match(added) {
+            if re.is_match(&stripped) {
+                check_locations
+                    .entry("diff-forbidden-terms".into())
+                    .or_insert_with(|| display_file.clone());
                 forbid_hits.push(format!(
-                    "{current_file}: forbidden `{term}` -> {}",
-                    truncate_chars(added.trim(), 80)
+                    "{display_file}: forbidden `{}` -> {}",
+                    sanitize_inline(term).text,
+                    truncate_chars(&clean_preview, 80)
                 ));
             }
         }
+    }
+
+    let primary_file = changed_files
+        .first()
+        .map(|f| sanitize_inline(f).text)
+        .filter(|f| !f.is_empty());
+    if let Some(ref first) = primary_file {
+        check_locations.insert("diff-scope".into(), first.clone());
     }
 
     let total_lines = added_total + deleted_total;
@@ -784,7 +1649,11 @@ fn check_git_repo(
                 opts.max_lines,
                 opts.max_files
             ),
-            details: changed_files.iter().take(12).cloned().collect(),
+            details: changed_files
+                .iter()
+                .take(12)
+                .map(|f| sanitize_inline(f).text)
+                .collect(),
         });
     } else {
         findings.push(PreflightFinding {
@@ -803,9 +1672,10 @@ fn check_git_repo(
         let changesets: Vec<String> = changed_files
             .iter()
             .filter(|f| f.starts_with(".changeset/"))
-            .cloned()
+            .map(|f| sanitize_inline(f).text)
             .collect();
         if !changesets.is_empty() {
+            check_locations.insert("no-changesets".into(), changesets[0].clone());
             findings.push(PreflightFinding {
                 check: "no-changesets".into(),
                 severity: Severity::Fail,
@@ -819,17 +1689,29 @@ fn check_git_repo(
     if !binary_files.is_empty() {
         let mut fail_bins = Vec::new();
         let mut warn_bins = Vec::new();
+        let mut first_fail_bin: Option<String> = None;
+        let mut first_warn_bin: Option<String> = None;
         for bin_path in &binary_files {
             if let Some(size) = head_blob_size(repo_root, bin_path) {
                 let kib = size / 1024;
+                let safe_bin = sanitize_inline(bin_path).text;
                 if size > BINARY_FAIL_BYTES {
-                    fail_bins.push(format!("{bin_path} ({kib} KiB)"));
+                    if first_fail_bin.is_none() {
+                        first_fail_bin = Some(safe_bin.clone());
+                    }
+                    fail_bins.push(format!("{safe_bin} ({kib} KiB)"));
                 } else if size > BINARY_WARN_BYTES {
-                    warn_bins.push(format!("{bin_path} ({kib} KiB)"));
+                    if first_warn_bin.is_none() {
+                        first_warn_bin = Some(safe_bin.clone());
+                    }
+                    warn_bins.push(format!("{safe_bin} ({kib} KiB)"));
                 }
             }
         }
         if !fail_bins.is_empty() {
+            if let Some(loc) = first_fail_bin {
+                check_locations.insert("diff-binary-size".into(), loc);
+            }
             findings.push(PreflightFinding {
                 check: "diff-binary-size".into(),
                 severity: Severity::Fail,
@@ -841,6 +1723,9 @@ fn check_git_repo(
                 details: fail_bins,
             });
         } else if !warn_bins.is_empty() {
+            if let Some(loc) = first_warn_bin {
+                check_locations.insert("diff-binary-size".into(), loc);
+            }
             findings.push(PreflightFinding {
                 check: "diff-binary-size".into(),
                 severity: Severity::Warn,
@@ -856,89 +1741,36 @@ fn check_git_repo(
 
     // Lockfile churn check
     if let Some(lock_finding) = check_lockfile_churn(&changed_files) {
+        if let Some(first_lock) = lock_finding.details.first() {
+            check_locations.insert("diff-lockfile-churn".into(), first_lock.clone());
+        }
         findings.push(lock_finding);
     }
 
-    if debug_hits.is_empty() {
-        findings.push(PreflightFinding {
-            check: "diff-debug-artifacts".into(),
-            severity: Severity::Pass,
-            message: "No stray debug prints or conflict markers in diff.".into(),
-            details: Vec::new(),
-        });
-    } else {
-        findings.push(PreflightFinding {
-            check: "diff-debug-artifacts".into(),
-            severity: Severity::Fail,
-            message: format!(
-                "Detected {} stray debug statement(s) or merge conflict marker(s) in added lines.",
-                debug_hits.len()
-            ),
-            details: debug_hits.into_iter().take(10).collect(),
-        });
-    }
-
-    if secret_hits.is_empty() {
-        findings.push(PreflightFinding {
-            check: "diff-secrets".into(),
-            severity: Severity::Pass,
-            message: "No high-confidence secrets or private keys in diff.".into(),
-            details: Vec::new(),
-        });
-    } else {
-        findings.push(PreflightFinding {
-            check: "diff-secrets".into(),
-            severity: Severity::Fail,
-            message: format!(
-                "Detected {} potential secret(s) or private key(s) in added lines.",
-                secret_hits.len()
-            ),
-            details: secret_hits.into_iter().take(10).collect(),
-        });
-    }
-
-    if local_path_hits.is_empty() {
-        findings.push(PreflightFinding {
-            check: "diff-local-paths".into(),
-            severity: Severity::Pass,
-            message: "No leaked local filesystem paths in diff.".into(),
-            details: Vec::new(),
-        });
-    } else {
-        findings.push(PreflightFinding {
-            check: "diff-local-paths".into(),
-            severity: Severity::Fail,
-            message: format!(
-                "Detected {} leaked local user path(s) in added lines.",
-                local_path_hits.len()
-            ),
-            details: local_path_hits.into_iter().take(10).collect(),
-        });
-    }
-
-    if !forbid_hits.is_empty() {
-        findings.push(PreflightFinding {
-            check: "diff-forbidden-terms".into(),
-            severity: Severity::Fail,
-            message: format!(
-                "Detected {} forbidden repo term(s) in added lines.",
-                forbid_hits.len()
-            ),
-            details: forbid_hits.into_iter().take(10).collect(),
-        });
-    }
+    findings.extend(finalize_diff_scan_findings(
+        debug_hits,
+        secret_hits,
+        local_path_hits,
+        forbid_hits,
+    ));
 
     // 8. Guardrails script detection / opt-in execution
-    if let Some(guard_finding) = handle_guardrails(
+    if let Some((guard_rel, guard_finding)) = handle_guardrails(
         repo_root,
         opts.guardrails_scripts,
         opts.run_guardrails,
         opts.guardrails_timeout_secs,
     )? {
+        check_locations.insert("repo-guardrails".into(), guard_rel);
         findings.push(guard_finding);
     }
 
-    Ok((base_ref, findings))
+    Ok(GitCheckOutput {
+        base_ref: safe_base_ref,
+        findings,
+        primary_file,
+        check_locations,
+    })
 }
 
 fn check_git_identity_from_output(
@@ -982,7 +1814,10 @@ fn check_git_identity_from_output(
             check: "git-identity".into(),
             severity: Severity::Warn,
             message: "Commit history contains placeholder or local-only author email(s).".into(),
-            details: bad_emails,
+            details: bad_emails
+                .into_iter()
+                .map(|e| sanitize_inline(&e).text)
+                .collect(),
         };
     }
 
@@ -994,14 +1829,20 @@ fn check_git_identity_from_output(
                 "Commits in this branch use {} different author email(s).",
                 emails.len()
             ),
-            details: emails.into_iter().collect(),
+            details: emails
+                .into_iter()
+                .map(|e| sanitize_inline(&e).text)
+                .collect(),
         };
     }
 
     PreflightFinding {
         check: "git-identity".into(),
         severity: Severity::Pass,
-        message: format!("Git identity configured and consistent across commits ({cfg_name})."),
+        message: format!(
+            "Git identity configured and consistent across commits ({}).",
+            sanitize_inline(&cfg_name).text
+        ),
         details: Vec::new(),
     }
 }
@@ -1058,7 +1899,7 @@ fn check_lockfile_churn(changed_files: &[String]) -> Option<PreflightFinding> {
                     manifests.contains(&other_base)
                 });
                 if !has_manifest {
-                    stray.push(file.clone());
+                    stray.push(sanitize_inline(file).text);
                 }
             }
         }
@@ -1081,7 +1922,7 @@ fn handle_guardrails(
     configured: &[String],
     run_guardrails: bool,
     timeout_secs: u64,
-) -> Result<Option<PreflightFinding>, AppError> {
+) -> Result<Option<(String, PreflightFinding)>, AppError> {
     let candidates: Vec<String> = if !configured.is_empty() {
         configured.to_vec()
     } else if cfg!(windows) {
@@ -1125,16 +1966,20 @@ fn handle_guardrails(
     let (Some(rel), Some(canon)) = (chosen_rel, chosen_canon) else {
         return Ok(None);
     };
+    let safe_rel = sanitize_inline(&rel).text;
 
     if !run_guardrails {
-        return Ok(Some(PreflightFinding {
-            check: "repo-guardrails".into(),
-            severity: Severity::Warn,
-            message: format!(
-                "Repo defines `{rel}` (not executed automatically). Inspect it and re-run with `--run-guardrails`."
-            ),
-            details: Vec::new(),
-        }));
+        return Ok(Some((
+            safe_rel.clone(),
+            PreflightFinding {
+                check: "repo-guardrails".into(),
+                severity: Severity::Warn,
+                message: format!(
+                    "Repo defines `{safe_rel}` (not executed automatically). Inspect it and re-run with `--run-guardrails`."
+                ),
+                details: Vec::new(),
+            },
+        )));
     }
 
     // Strip `\\?\` verbatim prefix after canonical confinement check so PowerShell
@@ -1165,7 +2010,7 @@ fn handle_guardrails(
         ),
         other => {
             return Err(AppError::Security(format!(
-                "Refused guardrails script '{rel}' with unsupported extension '.{other}'; only .sh and .ps1 are allowed."
+                "Refused guardrails script '{safe_rel}' with unsupported extension '.{other}'; only .sh and .ps1 are allowed."
             )));
         }
     };
@@ -1178,28 +2023,39 @@ fn handle_guardrails(
     )?;
 
     if timed_out {
-        return Ok(Some(PreflightFinding {
-            check: "repo-guardrails".into(),
-            severity: Severity::Fail,
-            message: format!("`{rel}` timed out after {timeout_secs}s and was terminated."),
-            details: output_lines.into_iter().take(8).collect(),
-        }));
+        return Ok(Some((
+            safe_rel.clone(),
+            PreflightFinding {
+                check: "repo-guardrails".into(),
+                severity: Severity::Fail,
+                message: format!(
+                    "`{safe_rel}` timed out after {timeout_secs}s and was terminated."
+                ),
+                details: output_lines.into_iter().take(8).collect(),
+            },
+        )));
     }
 
     if success {
-        Ok(Some(PreflightFinding {
-            check: "repo-guardrails".into(),
-            severity: Severity::Pass,
-            message: format!("`{rel}` passed."),
-            details: Vec::new(),
-        }))
+        Ok(Some((
+            safe_rel.clone(),
+            PreflightFinding {
+                check: "repo-guardrails".into(),
+                severity: Severity::Pass,
+                message: format!("`{safe_rel}` passed."),
+                details: Vec::new(),
+            },
+        )))
     } else {
-        Ok(Some(PreflightFinding {
-            check: "repo-guardrails".into(),
-            severity: Severity::Fail,
-            message: format!("`{rel}` failed."),
-            details: output_lines.into_iter().take(8).collect(),
-        }))
+        Ok(Some((
+            safe_rel.clone(),
+            PreflightFinding {
+                check: "repo-guardrails".into(),
+                severity: Severity::Fail,
+                message: format!("`{safe_rel}` failed."),
+                details: output_lines.into_iter().take(8).collect(),
+            },
+        )))
     }
 }
 
@@ -1335,33 +2191,47 @@ pub fn check_title(
         return findings;
     }
 
-    if vague_title_re().is_match(cleaned) {
+    let safe_title = sanitize_inline(cleaned).text;
+    let stripped_title = strip_invisible(cleaned).text;
+    let stripped_trimmed = stripped_title.trim();
+
+    if stripped_trimmed.is_empty() {
+        findings.push(PreflightFinding {
+            check: "pr-title".into(),
+            severity: Severity::Fail,
+            message: "PR title is empty.".into(),
+            details: Vec::new(),
+        });
+        return findings;
+    }
+
+    if vague_title_re().is_match(stripped_trimmed) {
         findings.push(PreflightFinding {
             check: "pr-title-clarity".into(),
             severity: Severity::Fail,
-            message: format!("PR title is too vague: `{cleaned}`."),
+            message: format!("PR title is too vague: `{safe_title}`."),
             details: Vec::new(),
         });
     }
 
     if require_conventional {
-        if let Some(caps) = conventional_title_re().captures(cleaned) {
+        if let Some(caps) = conventional_title_re().captures(stripped_trimmed) {
             findings.push(PreflightFinding {
                 check: "pr-title-format".into(),
                 severity: Severity::Pass,
-                message: format!("Conventional PR title valid: `{cleaned}`."),
+                message: format!("Conventional PR title valid: `{safe_title}`."),
                 details: Vec::new(),
             });
             if enforce_single_scope
                 && let Some(scope_m) = caps.get(3)
                 && !is_single_scope(scope_m.as_str())
             {
+                let safe_scope = sanitize_inline(scope_m.as_str()).text;
                 findings.push(PreflightFinding {
                     check: "pr-title-scope".into(),
                     severity: Severity::Fail,
                     message: format!(
-                        "PR title scope `{}` contains multiple scopes; this repository expects a single scope.",
-                        scope_m.as_str()
+                        "PR title scope `{safe_scope}` contains multiple scopes; this repository expects a single scope."
                     ),
                     details: Vec::new(),
                 });
@@ -1370,7 +2240,9 @@ pub fn check_title(
             findings.push(PreflightFinding {
                 check: "pr-title-format".into(),
                 severity: Severity::Fail,
-                message: format!("PR title does not follow `type(scope): summary`: `{cleaned}`."),
+                message: format!(
+                    "PR title does not follow `type(scope): summary`: `{safe_title}`."
+                ),
                 details: vec![
                     "Expected prefixes: feat, fix, docs, chore, refactor, test, perf, ci, build."
                         .into(),
@@ -1379,7 +2251,7 @@ pub fn check_title(
         }
     }
 
-    if cleaned.ends_with('.') {
+    if stripped_trimmed.ends_with('.') {
         findings.push(PreflightFinding {
             check: "pr-title-period".into(),
             severity: Severity::Warn,
@@ -1388,7 +2260,7 @@ pub fn check_title(
         });
     }
 
-    let char_len = cleaned.chars().count();
+    let char_len = stripped_trimmed.chars().count();
     if char_len > 100 {
         findings.push(PreflightFinding {
             check: "pr-title-length".into(),
@@ -1417,7 +2289,8 @@ pub fn check_body(
     forbid_terms: &[String],
 ) -> Vec<PreflightFinding> {
     let mut findings = Vec::new();
-    let cleaned = body.trim();
+    let stripped = strip_invisible(body).text;
+    let cleaned = stripped.trim();
     if cleaned.is_empty() {
         findings.push(PreflightFinding {
             check: "pr-body".into(),
@@ -1431,7 +2304,7 @@ pub fn check_body(
     // Placeholders & leftover HTML comments
     let placeholders: Vec<String> = placeholder_re()
         .find_iter(cleaned)
-        .map(|m| truncate_chars(m.as_str(), 80))
+        .map(|m| truncate_chars(&sanitize_inline(m.as_str()).text, 80))
         .take(5)
         .collect();
     if placeholders.is_empty() {
@@ -1467,7 +2340,10 @@ pub fn check_body(
     let should_require = match require_issue {
         Some(v) => v,
         None => title
-            .map(|t| needs_issue_prefix_re().is_match(t.trim()))
+            .map(|t| {
+                let clean = strip_invisible(t).text;
+                needs_issue_prefix_re().is_match(clean.trim())
+            })
             .unwrap_or(false),
     };
     let has_link = issue_link_re().is_match(cleaned);
@@ -1612,10 +2488,11 @@ pub fn check_body(
         if let Some(re) = compile_forbid_regex(trimmed)
             && re.is_match(cleaned)
         {
+            let safe_term = sanitize_inline(trimmed).text;
             findings.push(PreflightFinding {
                 check: "forbidden-term-body".into(),
                 severity: Severity::Fail,
-                message: format!("Forbidden repo term `{trimmed}` appears in PR description."),
+                message: format!("Forbidden repo term `{safe_term}` appears in PR description."),
                 details: Vec::new(),
             });
         }
@@ -1816,6 +2693,10 @@ pub fn unquote_git_path(raw: &str) -> String {
 /// never skip over shared delimiters, and space-containing Windows usernames only
 /// match when closed by a path separator or quote.
 pub fn detect_local_path(line: &str) -> Option<String> {
+    if line.chars().any(is_dangerous_invisible) {
+        let clean = strip_invisible(line).text;
+        return scan_windows_local_path(&clean).or_else(|| scan_unix_local_path(&clean));
+    }
     if let Some(hit) = scan_windows_local_path(line) {
         return Some(hit);
     }
@@ -2119,7 +3000,7 @@ fn vague_title_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:[a-z]+(?:\([^)]+\))?:\s*)?(fix bug|bug fix|update|changes|wip|test|misc|stuff|cleanup|fix issue)\.?$",
+            r"(?i)^(?:[a-z]+(?:\([^)]+\))?!?:\s*)?(fix bug|bug fix|update|changes|wip|test|misc|stuff|cleanup|fix issue)\.?$",
         )
         .expect("valid regex")
     })

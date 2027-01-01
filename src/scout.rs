@@ -1,6 +1,6 @@
 //! High-signal open issue scout and transparent mergeability scorer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use clap::ValueEnum;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::error::AppError;
 use crate::github::{GitHubClient, GitHubTransport};
-use crate::health::{HealthWarning, ScoreFactor};
+use crate::health::{HealthWarning, ScoreFactor, analyze_targets_parallel};
 use crate::parallel::map_bounded;
 use crate::sanitize::{sanitize_inline, strip_invisible};
 use crate::target::TargetRepo;
@@ -191,27 +191,58 @@ pub struct IssueOpportunity {
     pub open_competing_prs: Vec<LinkedPr>,
     pub matched_platform: Option<String>,
     pub score: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_health_score: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_verdict: Option<String>,
     pub reasons: Vec<String>,
     pub warnings: Vec<String>,
     pub breakdown: Vec<ScoreFactor>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScoutOptions {
     pub per_repo: u32,
     pub min_score: u32,
     pub platform: PlatformPreference,
     pub include_claimed: bool,
+    pub since_days: Option<u64>,
+    pub include_labels: Vec<String>,
+    pub exclude_labels: Vec<String>,
+    pub weighted: bool,
+}
+
+pub struct ScoutRunOutput {
+    pub opportunities: Vec<IssueOpportunity>,
+    pub warnings: Vec<HealthWarning>,
+    pub failed_scout_targets: usize,
 }
 
 pub fn scout_targets_parallel(
     client: &GitHubClient,
     targets: &[TargetRepo],
-    opts: ScoutOptions,
+    opts: &ScoutOptions,
     max_workers: usize,
-) -> (Vec<IssueOpportunity>, Vec<HealthWarning>) {
+) -> ScoutRunOutput {
     let now_unix = now_unix_secs();
     let resolved_platform = opts.platform.resolve();
+
+    let (health_map, health_warnings): (BTreeMap<String, (u32, String)>, Vec<HealthWarning>) =
+        if opts.weighted {
+            let (health_items, h_warnings) = analyze_targets_parallel(client, targets, max_workers);
+            let map = health_items
+                .into_iter()
+                .map(|h| {
+                    (
+                        h.repo.to_ascii_lowercase(),
+                        (h.receptiveness_score, h.verdict),
+                    )
+                })
+                .collect();
+            (map, h_warnings)
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
 
     let per_target = map_bounded(targets, max_workers, |target| {
         scout_repo(client, target, opts, resolved_platform, now_unix)
@@ -219,15 +250,63 @@ pub fn scout_targets_parallel(
 
     let mut all_opps = Vec::new();
     let mut warnings = Vec::new();
+    let mut failed_repos = BTreeSet::new();
+    let mut failed_scout_targets = 0usize;
     for (target, res) in targets.iter().zip(per_target) {
         match res {
             Ok(opps) => all_opps.extend(opps),
-            Err(e) => warnings.push(HealthWarning {
-                repo: target.repo.clone(),
-                error: sanitize_inline(&e.to_string()).text,
-            }),
+            Err(e) => {
+                failed_scout_targets += 1;
+                failed_repos.insert(target.repo.to_ascii_lowercase());
+                if let Ok(spec) = target.spec() {
+                    failed_repos.insert(spec.full_name().to_ascii_lowercase());
+                }
+                warnings.push(HealthWarning {
+                    repo: target.repo.clone(),
+                    error: sanitize_inline(&e.to_string()).text,
+                });
+            }
         }
     }
+
+    for hw in health_warnings {
+        if !failed_repos.contains(&hw.repo.to_ascii_lowercase()) {
+            warnings.push(HealthWarning {
+                repo: hw.repo,
+                error: format!("health weighting skipped: {}", hw.error),
+            });
+        }
+    }
+
+    if opts.weighted && !health_map.is_empty() {
+        for opp in &mut all_opps {
+            if let Some((health_score, verdict)) = health_map.get(&opp.repo.to_ascii_lowercase()) {
+                let raw = opp.score;
+                let blended = ((raw as f64 * 0.70) + (*health_score as f64 * 0.30))
+                    .round()
+                    .clamp(0.0, 100.0) as u32;
+                let delta = blended as i32 - raw as i32;
+                opp.score = blended;
+                opp.repo_health_score = Some(*health_score);
+                opp.repo_verdict = Some(verdict.clone());
+                opp.breakdown.push(ScoreFactor {
+                    factor: "repo-health".into(),
+                    delta,
+                    reason: format!(
+                        "blended 70/30 with repo receptiveness {health_score}/100 ({verdict})"
+                    ),
+                });
+                if verdict == "PRIME" {
+                    opp.reasons.push("PRIME repo receptiveness".into());
+                } else if verdict == "HARD" {
+                    opp.warnings
+                        .push(format!("HARD repo receptiveness ({health_score}/100)"));
+                }
+            }
+        }
+    }
+
+    all_opps.retain(|o| o.score >= opts.min_score);
 
     all_opps.sort_by(|a, b| {
         b.score
@@ -237,13 +316,17 @@ pub fn scout_targets_parallel(
             .then_with(|| a.comment_count.cmp(&b.comment_count))
     });
 
-    (all_opps, warnings)
+    ScoutRunOutput {
+        opportunities: all_opps,
+        warnings,
+        failed_scout_targets,
+    }
 }
 
 fn scout_repo(
     client: &GitHubClient,
     target: &TargetRepo,
-    opts: ScoutOptions,
+    opts: &ScoutOptions,
     resolved_platform: PlatformPreference,
     now_unix: i64,
 ) -> Result<Vec<IssueOpportunity>, AppError> {
@@ -264,12 +347,32 @@ fn scout_repo(
             ))
         })?;
 
+    let canonical_repo = repo_data
+        .get("nameWithOwner")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_inline(s).text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| spec.full_name());
+
     let nodes = repo_data
         .get("issues")
         .and_then(|i| i.get("nodes"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+
+    let include_lower: Vec<String> = opts
+        .include_labels
+        .iter()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let exclude_lower: Vec<String> = opts
+        .exclude_labels
+        .iter()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
 
     let mut out = Vec::new();
     for node in &nodes {
@@ -278,23 +381,31 @@ fn scout_repo(
         }
         if let Some(opp) = score_issue(
             target,
+            &canonical_repo,
             node,
             resolved_platform,
             opts.include_claimed,
+            opts.since_days,
+            &include_lower,
+            &exclude_lower,
             now_unix,
-        ) && opp.score >= opts.min_score
-        {
+        ) {
             out.push(opp);
         }
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_issue(
     target: &TargetRepo,
+    canonical_repo: &str,
     issue: &Value,
     platform: PlatformPreference,
     include_claimed: bool,
+    since_days: Option<u64>,
+    include_labels: &[String],
+    exclude_labels: &[String],
     now_unix: i64,
 ) -> Option<IssueOpportunity> {
     let number = issue.get("number").and_then(Value::as_u64)?;
@@ -398,6 +509,18 @@ fn score_issue(
     // Hard filters.
     if SKIP_LABELS.iter().any(|l| labels_lower.contains(*l)) {
         return None;
+    }
+    if !include_labels.is_empty() && !include_labels.iter().any(|l| labels_lower.contains(l)) {
+        return None;
+    }
+    if exclude_labels.iter().any(|l| labels_lower.contains(l)) {
+        return None;
+    }
+    if let Some(max_days) = since_days {
+        let age = days_since(&updated_at, now_unix)?;
+        if age > 0 && (age as u64) > max_days {
+            return None;
+        }
     }
     if !include_claimed && (assignee_count > 0 || !open_prs.is_empty()) {
         return None;
@@ -598,7 +721,7 @@ fn score_issue(
     }
 
     Some(IssueOpportunity {
-        repo: target.repo.clone(),
+        repo: canonical_repo.to_string(),
         tier: target.tier,
         org_group: target.org_group.clone(),
         number,
@@ -614,6 +737,8 @@ fn score_issue(
         open_competing_prs: open_prs,
         matched_platform,
         score: score.clamp(0, 100) as u32,
+        repo_health_score: None,
+        repo_verdict: None,
         reasons,
         warnings,
         breakdown,

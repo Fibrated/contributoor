@@ -122,7 +122,29 @@ pub fn generate_brief(
                 "Optional"
             }
         ),
+        format!(
+            "- **DCO Sign-Off Required:** {}",
+            if contract.require_dco {
+                "Yes (`git commit -s`)"
+            } else {
+                "Optional"
+            }
+        ),
     ];
+
+    if !contract.workspace_scopes.is_empty() {
+        let formatted: Vec<String> = contract
+            .workspace_scopes
+            .iter()
+            .take(12)
+            .map(|w| {
+                let s = sanitize_inline(w);
+                stripped_total += s.stripped_count;
+                format!("`{}`", s.text)
+            })
+            .collect();
+        lines.push(format!("- **Workspace Scopes:** {}", formatted.join(", ")));
+    }
 
     if !contract.recurring_headings.is_empty() {
         let formatted: Vec<String> = contract

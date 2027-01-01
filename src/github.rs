@@ -79,12 +79,10 @@ impl GitHubClient {
                     Some(url) => validate_api_base_url(&url)?,
                     None => DEFAULT_API_BASE.to_string(),
                 };
-                let token = ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|name| {
-                    std::env::var(name)
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
+                let token = detect_http_token_env()
+                    .and_then(|name| std::env::var(name).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
 
                 let agent = ureq::AgentBuilder::new()
                     .timeout(Duration::from_secs(30))
@@ -175,6 +173,43 @@ impl GitHubClient {
         };
         Ok(arr
             .iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str).map(String::from))
+            .collect())
+    }
+
+    pub fn list_subdir_names(
+        &self,
+        owner: &str,
+        repo: &str,
+        dir_path: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Vec<String>, AppError> {
+        let trimmed = dir_path.trim_matches('/');
+        let mut endpoint = if trimmed.is_empty() {
+            format!("repos/{owner}/{repo}/contents")
+        } else {
+            let encoded = encode_repo_subpath(trimmed)?;
+            format!("repos/{owner}/{repo}/contents/{encoded}")
+        };
+        if let Some(r) = git_ref
+            && !r.is_empty()
+        {
+            endpoint.push_str("?ref=");
+            endpoint.push_str(&percent_encode_query_value(r));
+        }
+
+        let data = match self.get_json(&endpoint) {
+            Ok(v) => v,
+            Err(AppError::NotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+
+        let Some(arr) = data.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("dir"))
             .filter_map(|item| item.get("name").and_then(Value::as_str).map(String::from))
             .collect())
     }
@@ -343,6 +378,18 @@ fn parse_graphql_json(body: &str) -> Result<Value, AppError> {
     }
 
     Ok(data)
+}
+
+pub fn detect_http_token_env() -> Option<&'static str> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+pub fn probe_gh_auth() -> bool {
+    gh_is_authenticated()
 }
 
 fn gh_is_authenticated() -> bool {

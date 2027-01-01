@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::brand::{APP_NAME, CONTRACT_SCHEMA, ENV_CONFIG_DIR, schema_id};
+use crate::brand::{APP_NAME, CONTRACT_SCHEMA, CONTRACT_SCHEMA_URL, ENV_CONFIG_DIR, schema_id};
 use crate::cache::atomic_write_file;
 use crate::error::AppError;
 use crate::target::{Preset, user_config_path};
@@ -70,13 +70,16 @@ pub fn init_repo_contract(
     }
 
     let template = format!(
-        r#"schema = "{CONTRACT_SCHEMA}"
+        r#"#:schema {CONTRACT_SCHEMA_URL}
+schema = "{CONTRACT_SCHEMA}"
 
 [pr]
 base_branch = "main"
 conventional_titles = true
 single_scope = false
 require_linked_issue = false
+require_dco = false
+check_commits = false
 max_lines = 400
 max_files = 12
 max_body_words = 350
@@ -87,6 +90,10 @@ recurring_headings = []
 scripts = []
 forbid_terms = []
 ignore_diff_paths = []
+
+# Optional per-check severity overrides ("off", "warn", or "fail"):
+# [rules]
+# diff-lockfile-churn = "off"
 "#
     );
 

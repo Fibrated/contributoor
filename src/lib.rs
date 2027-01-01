@@ -4,6 +4,7 @@ pub mod brand;
 pub mod brief;
 pub mod cache;
 pub mod contract;
+pub mod doctor;
 pub mod error;
 pub mod format;
 pub mod github;
@@ -20,29 +21,33 @@ pub mod time;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 
 use crate::brand::{APP_NAME, APP_VERSION, ENV_TRANSPORT};
 use crate::brief::generate_brief;
 use crate::cache::{FileCache, atomic_write_file};
 use crate::contract::synthesize_repo_contract;
+use crate::doctor::run_doctor;
 use crate::error::{AppError, ExitStatus};
 use crate::format::{
-    format_brief_json, format_brief_text, format_health_json, format_health_markdown,
-    format_health_table, format_ledger_entry_json, format_ledger_json, format_ledger_stats_json,
-    format_ledger_stats_table, format_ledger_table, format_preflight_github, format_preflight_json,
-    format_preflight_markdown, format_preflight_sarif, format_preflight_table, format_rules_json,
-    format_rules_text, format_scout_json, format_scout_markdown, format_scout_table,
-    format_targets_json, format_targets_markdown, format_targets_table,
+    format_brief_json, format_brief_text, format_doctor_json, format_doctor_text,
+    format_health_json, format_health_markdown, format_health_table, format_ledger_entry_json,
+    format_ledger_json, format_ledger_stats_json, format_ledger_stats_table,
+    format_ledger_sync_json, format_ledger_sync_table, format_ledger_table,
+    format_preflight_github, format_preflight_json, format_preflight_markdown,
+    format_preflight_sarif, format_preflight_table, format_rules_json, format_rules_text,
+    format_scout_json, format_scout_markdown, format_scout_table, format_targets_json,
+    format_targets_markdown, format_targets_table,
 };
 use crate::github::{GitHubClient, TransportMode};
 use crate::health::analyze_targets_parallel;
 use crate::init::{init_repo_contract, init_summary_text, init_user_config, skill_markdown};
 use crate::ledger::{
-    Stage, UpsertEntryRequest, compute_stats, default_ledger_path, load_ledger, update_entry,
-    upsert_entry,
+    Stage, UpsertEntryRequest, compute_stats, default_ledger_path, load_ledger, sync_ledger,
+    update_entry, upsert_entry,
 };
-use crate::preflight::{PreflightRequest, run_preflight};
+use crate::preflight::{PreflightRequest, run_pr_preflight, run_preflight};
 use crate::scout::{PlatformPreference, ScoutOptions, scout_targets_parallel};
 use crate::target::{Preset, TargetFilter, load_targets, parse_target_spec, resolve_targets};
 
@@ -200,6 +205,22 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         include_claimed: bool,
 
+        /// Only include issues updated within the last N days.
+        #[arg(long)]
+        since: Option<u64>,
+
+        /// Require issue to match any given label (repeatable, case-insensitive).
+        #[arg(long)]
+        label: Vec<String>,
+
+        /// Exclude issues with any given label (repeatable, case-insensitive).
+        #[arg(long)]
+        exclude_label: Vec<String>,
+
+        /// Blend issue score 70/30 with each repository's health receptiveness score.
+        #[arg(long, default_value_t = false)]
+        weighted: bool,
+
         /// Minimum opportunity score (0-100).
         #[arg(long, default_value_t = 45)]
         min_score: u32,
@@ -261,8 +282,12 @@ pub enum Commands {
     /// Run deterministic local PR preflight gate (works zero-flag from any subdir or worktree).
     Preflight {
         /// Path inside a git repository (defaults to current working directory).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pr")]
         repo: Option<PathBuf>,
+
+        /// Audit an existing GitHub pull request read-only (owner/repo#N or PR URL).
+        #[arg(long, conflicts_with_all = ["repo", "base", "allow_detached", "check_identity", "run_guardrails"])]
+        pr: Option<String>,
 
         /// Base branch or ref (auto-detected from upstream/origin or repo contract if omitted).
         #[arg(long)]
@@ -295,6 +320,14 @@ pub enum Commands {
         /// Enforce single-scope conventional titles (disallow `fix(a, b):`).
         #[arg(long)]
         single_scope: bool,
+
+        /// Check every commit subject against the repository title convention.
+        #[arg(long)]
+        check_commits: bool,
+
+        /// Require a `Signed-off-by:` DCO trailer on every commit.
+        #[arg(long)]
+        require_dco: bool,
 
         /// Skip PR body brevity check.
         #[arg(long)]
@@ -340,6 +373,10 @@ pub enum Commands {
         #[arg(long)]
         strict: bool,
 
+        /// Also write SARIF 2.1.0 output to this file in a single run.
+        #[arg(long)]
+        sarif_out: Option<PathBuf>,
+
         #[arg(long, value_enum, default_value_t = PreflightFormat::Table)]
         format: PreflightFormat,
     },
@@ -376,6 +413,23 @@ pub enum Commands {
     Skill {
         #[command(subcommand)]
         action: SkillCommand,
+    },
+
+    /// Check git/gh environment, read-only GitHub rate limit, cache, state, and repo contract.
+    Doctor {
+        /// Skip the live GitHub API rate-limit check.
+        #[arg(long, default_value_t = false)]
+        offline: bool,
+
+        #[arg(long, value_enum, default_value_t = TextJsonFormat::Text)]
+        format: TextJsonFormat,
+    },
+
+    /// Generate shell completion scripts to stdout.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+        #[arg(value_enum)]
+        shell: Shell,
     },
 }
 
@@ -437,6 +491,24 @@ pub enum LedgerCommand {
 
     /// Show contribution pipeline stage counts.
     Stats {
+        #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
+        format: TableJsonFormat,
+    },
+
+    /// Sync tracked GitHub PR states read-only and update local ledger stages.
+    Sync {
+        /// Preview stage changes without writing ledger.json.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Re-check entries already in terminal stages (merged, closed, dropped).
+        #[arg(long, default_value_t = false)]
+        all: bool,
+
+        /// Maximum concurrent workers for multi-PR queries.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+
         #[arg(long, value_enum, default_value_t = TableJsonFormat::Table)]
         format: TableJsonFormat,
     },
@@ -557,6 +629,10 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
             selection,
             platform,
             include_claimed,
+            since,
+            label,
+            exclude_label,
+            weighted,
             min_score,
             per_repo,
             limit,
@@ -584,19 +660,27 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
                 min_score,
                 platform,
                 include_claimed,
+                since_days: since,
+                include_labels: label,
+                exclude_labels: exclude_label,
+                weighted,
             };
-            let (mut opps, warnings) =
-                scout_targets_parallel(&client, &targets, opts, jobs.clamp(1, 8));
+            let scout_out = scout_targets_parallel(&client, &targets, &opts, jobs.clamp(1, 8));
+            let mut opps = scout_out.opportunities;
+            let warnings = scout_out.warnings;
             if !matches!(format, TableFormat::Json) {
                 for w in &warnings {
                     eprintln!("Warning: couldn't scout {}: {}", w.repo, w.error);
                 }
             }
-            if opps.is_empty() && !warnings.is_empty() && warnings.len() == targets.len() {
+            if opps.is_empty() && scout_out.failed_scout_targets == targets.len() {
+                let first_err = warnings
+                    .first()
+                    .map(|w| w.error.as_str())
+                    .unwrap_or("unknown error");
                 return Err(AppError::GitHub(format!(
-                    "All {} target scout query(s) failed; first error: {}",
-                    warnings.len(),
-                    warnings[0].error
+                    "All {} target scout query(s) failed; first error: {first_err}",
+                    scout_out.failed_scout_targets
                 )));
             }
             opps.truncate(limit);
@@ -663,6 +747,7 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
 
         Commands::Preflight {
             repo,
+            pr,
             base,
             contract,
             title,
@@ -671,6 +756,8 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
             require_issue,
             no_issue_required,
             single_scope,
+            check_commits,
+            require_dco,
             allow_long,
             allow_changesets,
             allow_detached,
@@ -682,6 +769,7 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
             run_guardrails,
             guardrails_timeout,
             strict,
+            sarif_out,
             format,
         } => {
             let body_text = if let Some(ref bf) = body_file {
@@ -706,6 +794,8 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
                 body: body_text,
                 require_issue: req_issue,
                 single_scope: if single_scope { Some(true) } else { None },
+                check_commits: if check_commits { Some(true) } else { None },
+                require_dco: if require_dco { Some(true) } else { None },
                 allow_long,
                 allow_changesets: if allow_changesets { Some(true) } else { None },
                 allow_detached,
@@ -719,7 +809,17 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
                 strict,
             };
 
-            let report = run_preflight(&req)?;
+            let report = if let Some(pr_raw) = pr {
+                let pr_spec = parse_target_spec(&pr_raw)?;
+                let client = GitHubClient::new(cli.transport, cache)?;
+                run_pr_preflight(&client, &pr_spec, &req)?
+            } else {
+                run_preflight(&req)?
+            };
+            if let Some(ref sarif_path) = sarif_out {
+                let sarif_json = format_preflight_sarif(&report)?;
+                write_report_file(sarif_path, &sarif_json)?;
+            }
             let rendered = match format {
                 PreflightFormat::Table => format_preflight_table(&report),
                 PreflightFormat::Markdown => format_preflight_markdown(&report),
@@ -819,6 +919,33 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
                     println!("{rendered}");
                     Ok(())
                 }
+                LedgerCommand::Sync {
+                    dry_run,
+                    all,
+                    jobs,
+                    format,
+                } => {
+                    let client = GitHubClient::new(cli.transport, cache)?;
+                    let report = sync_ledger(&path, &client, dry_run, all, jobs.clamp(1, 8))?;
+                    if !matches!(format, TableJsonFormat::Json) {
+                        for w in &report.warnings {
+                            eprintln!("Warning: couldn't sync {}: {}", w.repo, w.error);
+                        }
+                    }
+                    if report.checked == 0 && !report.warnings.is_empty() {
+                        return Err(AppError::GitHub(format!(
+                            "All {} ledger sync query(s) failed; first error: {}",
+                            report.warnings.len(),
+                            report.warnings[0].error
+                        )));
+                    }
+                    let rendered = match format {
+                        TableJsonFormat::Table => format_ledger_sync_table(&report),
+                        TableJsonFormat::Json => format_ledger_sync_json(&report)?,
+                    };
+                    println!("{rendered}");
+                    Ok(())
+                }
             }
         }
 
@@ -851,6 +978,26 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
                 Ok(())
             }
         },
+
+        Commands::Doctor { offline, format } => {
+            let report = run_doctor(cli.transport, offline)?;
+            let rendered = match format {
+                TextJsonFormat::Text => format_doctor_text(&report),
+                TextJsonFormat::Json => format_doctor_json(&report)?,
+            };
+            println!("{rendered}");
+            if report.ok {
+                Ok(())
+            } else {
+                Err(AppError::CheckFailed)
+            }
+        }
+
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, APP_NAME, &mut std::io::stdout());
+            Ok(())
+        }
     }
 }
 

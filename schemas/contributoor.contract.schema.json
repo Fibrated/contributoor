@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Fibrated/contributoor/main/schemas/contributoor.contract.schema.json",
+  "title": "contributoor repository contract",
+  "description": "Maintainer-authored PR contract for contributoor (.github/contributoor.toml or .contributoor.toml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "contributoor.contract/1",
+      "description": "Contract schema version identifier."
+    },
+    "pr": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pull request conventions checked by contributoor preflight.",
+      "properties": {
+        "base_branch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Target branch for pull requests (for example, main or dev)."
+        },
+        "conventional_titles": {
+          "type": "boolean",
+          "description": "Require conventional commit PR titles (`type(scope): summary`)."
+        },
+        "single_scope": {
+          "type": "boolean",
+          "description": "Disallow multi-scope conventional titles such as `fix(a, b): ...`."
+        },
+        "require_linked_issue": {
+          "type": "boolean",
+          "description": "Require a closing issue reference (`Fixes #N` or `Closes #N`) in PR descriptions."
+        },
+        "require_dco": {
+          "type": "boolean",
+          "description": "Require a `Signed-off-by: Name <email>` DCO trailer on every commit."
+        },
+        "check_commits": {
+          "type": "boolean",
+          "description": "Validate every commit subject in the PR against the title convention."
+        },
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum changed lines (additions + deletions) before WARN."
+        },
+        "max_files": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum changed files before WARN."
+        },
+        "max_body_words": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum PR body word count before WARN."
+        },
+        "allow_changesets": {
+          "type": "boolean",
+          "description": "Allow `.changeset/` files in pull request diffs."
+        },
+        "recurring_headings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Recommended Markdown section headings included by `contributoor brief`."
+        }
+      }
+    },
+    "guardrails": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Repository-specific diff exclusions, forbidden terms, and opt-in guardrail scripts.",
+      "properties": {
+        "scripts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative paths (confined to repo root) to opt-in `.sh`/`.ps1` scripts executed only when `--run-guardrails` is passed."
+        },
+        "forbid_terms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Case-insensitive terms flagged in added diff lines and PR descriptions."
+        },
+        "ignore_diff_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Relative paths or `dir/**` prefixes skipped during diff line scanning."
+        }
+      }
+    },
+    "rules": {
+      "type": "object",
+      "description": "Per-check severity overrides (`off`, `warn`, or `fail`). Passing checks remain PASS.",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["off", "warn", "fail"]
+      }
+    }
+  }
+}

@@ -4,6 +4,7 @@ pub const APP_NAME: &str = "contributoor";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SCHEMA_PREFIX: &str = "contributoor";
 pub const CONTRACT_SCHEMA: &str = "contributoor.contract/1";
+pub const CONTRACT_SCHEMA_URL: &str = "https://raw.githubusercontent.com/Fibrated/contributoor/main/schemas/contributoor.contract.schema.json";
 
 pub const ENV_CACHE_DIR: &str = "CONTRIBUTOOR_CACHE_DIR";
 pub const ENV_CONFIG_DIR: &str = "CONTRIBUTOOR_CONFIG_DIR";
